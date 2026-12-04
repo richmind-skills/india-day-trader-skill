@@ -64,7 +64,29 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from decimal import Decimal, InvalidOperation, ROUND_FLOOR, ROUND_CEILING, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+
+# The shared package is a sibling of the skill folders.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+from india_core.market import (  # noqa: E402
+    CAS_START,
+    IST_OFFSET,
+    PREOPEN_NEW,
+    ist_to_utc,
+    detailed_session_rules as session_rules,
+    to_ist,
+    decimal_tick_size,
+    format_rule_versions,
+    guard_stop_update,
+    round_decimal,
+    rule_versions,
+)
+from india_core.paths import work_path  # noqa: E402
+from india_core.provenance import make_provenance  # noqa: E402
+from india_core.calendar import (
+    ENTRY_HOLIDAY_LABELS, NSE_HOLIDAYS_2026, read_holidays, trading_day as regular_trading_day,
+)
+from india_core.fo import cas_status as shared_cas_status, parse_cas_flag, parse_fo_list, refresh_fo_list
 
 UA = "Mozilla/5.0 (compatible; india-day-trader-skill/1.0; +https://github.com/)"
 BROWSER_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
@@ -77,23 +99,13 @@ ATR_BARS = 14
 MIN_RISK_PCT = Decimal("0.05")     # risk under 0.05% of the price is inside the spread's noise
 PAISA = Decimal("0.01")
 EPOCH = datetime.datetime(1970, 1, 1)
-IST_OFFSET = datetime.timedelta(hours=5, minutes=30)
 SEC_LIST_URL = "https://nsearchives.nseindia.com/content/equities/sec_list.csv"
-SEC_LIST_CACHE = "trader-in/sec_list.csv"
+SEC_LIST_CACHE = work_path("sec_list.csv")
 NOTE = "A stop is a plan, not a guarantee: a gap or a fast market can fill past it."
 
 # NSE capital-market trading holidays 2026 (NSE CM list, read 2026-10-23). A cached live
 # list in trader-in/holidays.json (written by india-entry and others) is merged on top.
-NSE_HOLIDAYS = {
-    "2026-01-15": "NSE trading holiday", "2026-01-26": "Republic Day", "2026-02-15": "Mahashivratri",
-    "2026-03-03": "Holi", "2026-03-21": "Id-ul-Fitr (Ramzan Id)", "2026-03-26": "Shri Ram Navami",
-    "2026-03-31": "Shri Mahavir Jayanti", "2026-04-03": "Good Friday",
-    "2026-04-14": "Dr. Baba Saheb Ambedkar Jayanti", "2026-05-01": "Maharashtra Day", "2026-05-28": "Bakri Id",
-    "2026-06-26": "Muharram", "2026-08-15": "Independence Day", "2026-09-14": "Ganesh Chaturthi",
-    "2026-10-02": "Mahatma Gandhi Jayanti", "2026-10-20": "Dussehra",
-    "2026-11-08": "Diwali Laxmi Pujan (Muhurat trading session only)", "2026-11-10": "Diwali Balipratipada",
-    "2026-11-24": "Guru Nanak Jayanti", "2026-12-25": "Christmas",
-}
+NSE_HOLIDAYS = dict(NSE_HOLIDAYS_2026, **ENTRY_HOLIDAY_LABELS)
 OPEN = datetime.time(9, 15)
 CLOSE = datetime.time(15, 30)
 
@@ -106,14 +118,6 @@ _Err = PlanError
 
 
 # ---------------------------------------------------------------- time (IST is a fixed UTC+05:30)
-
-def to_ist(utc):
-    return utc.replace(tzinfo=None) + IST_OFFSET
-
-
-def ist_to_utc(local):
-    return local.replace(tzinfo=None) - IST_OFFSET
-
 
 def utc_now():
     return datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0, tzinfo=None)
@@ -173,36 +177,14 @@ def ampm(t):
     return "%d:%02d %s" % (h, t.minute, "AM" if t.hour < 12 else "PM")
 
 
-def load_holiday_cache(path="trader-in/holidays.json"):
-    """Merge a cached NSE holiday list ({"holidays": {date: name}} or NSE's {"CM": [...]}) if present."""
-    if not path or not os.path.exists(path):
-        return
-    try:
-        with open(path, encoding="utf-8") as fh:
-            doc = json.load(fh)
-    except (OSError, ValueError):
-        return
-    items = doc.get("holidays") if isinstance(doc, dict) else doc
-    if items is None and isinstance(doc, dict):
-        items = doc.get("CM") or []
-    if isinstance(items, dict):
-        items = [{"date": k, "name": v} for k, v in items.items()]
-    for it in items or []:
-        raw = it if isinstance(it, str) else (it.get("date") or it.get("tradingDate") or "") if isinstance(it, dict) else ""
-        for fmt in ("%Y-%m-%d", "%d-%b-%Y"):
-            try:
-                d = datetime.datetime.strptime(str(raw).strip(), fmt).date().isoformat()
-            except ValueError:
-                continue
-            NSE_HOLIDAYS[d] = (it.get("name") or it.get("description") or "NSE trading holiday") \
-                if isinstance(it, dict) else "NSE trading holiday"
-            break
+def load_holiday_cache(path=work_path("holidays.json")):
+    NSE_HOLIDAYS.update(read_holidays(path, default_name="NSE trading holiday"))
 
 
 def session(d, cas=None):
     """(open_time, close_time) in India time, or None if closed all day. The close is the end of
     continuous trading: 15:15 for a CAS (F&O) stock from 2026-08-03 (or when unknown), else 15:30."""
-    if d.weekday() >= 5 or d.isoformat() in NSE_HOLIDAYS:
+    if not regular_trading_day(d, NSE_HOLIDAYS)[0]:
         return None
     return OPEN, parse_hhmm(session_rules(cas, d)["close"], "close")
 
@@ -237,34 +219,9 @@ def yahoo_symbol(sym, exch="NSE"):
 # ---------------------------------------------------------------- session rules (closing auction) and broker files
 # The same block is copied into india-entry/entry.py and india-exit/exit.py.
 
-CAS_START = datetime.date(2026, 8, 3)       # NSE closing auction session (CAS) 15:15-15:35 for F&O stocks
-PREOPEN_NEW = datetime.date(2026, 9, 7)     # pre-open order entry 09:00-09:10 from this day (09:00-09:08 before)
-FO_LIST_URL = "https://nsearchives.nseindia.com/content/fo/fo_mktlots.csv"
-FO_CACHE = "trader-in/fo_list.txt"
-FO_MAX_AGE = 7 * 86400
-FO_INDEXES = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50", "NIFTYFPI"}
+FO_CACHE = work_path("fo_list.txt")
 SOURCE_LABEL = {"yahoo": "Yahoo, free, can lag", "broker": "broker candles", "broker-ltp": "broker, live",
                 "flags": "your price"}
-
-
-def session_rules(cas, day):
-    """The day's session for one stock. cas: True / False / None (unknown -> the stricter CAS rules).
-    Zerodha MIS auto square-off: CAS stocks 15:12, others 15:25 (support.zerodha.com, read 2026-10-23)."""
-    strict = cas is not False and day >= CAS_START
-    return {
-        "open": "09:15",
-        "close": "15:15" if strict else "15:30",        # end of continuous trading
-        "square_off": "15:12" if strict else "15:25",   # Zerodha MIS auto square-off
-        "flat_by_default": "15:00" if strict else "15:10",
-        "no_entries_after_default": "14:45",
-        "bars_5m": 72 if strict else 75,
-        "pre_open": "09:00-09:10" if day >= PREOPEN_NEW else "09:00-09:08",
-        "cas": cas, "strict": strict,
-        "label": ("CAS stock (F&O): continuous trading ends 15:15, Zerodha squares off MIS at 15:12" if strict and cas
-                  else "F&O list unknown: using the stricter CAS rules (continuous trading ends 15:15, "
-                       "Zerodha squares off MIS at 15:12)" if strict
-                  else "non-CAS stock: trades to 15:30, Zerodha squares off MIS at 15:25"),
-    }
 
 
 def _fetch_text(url, timeout=20):
@@ -280,85 +237,16 @@ def _fetch_text(url, timeout=20):
     raise OSError(str(err))
 
 
-def parse_fo_list(text):
-    """NSE fo_mktlots.csv (UNDERLYING, SYMBOL, lots...) or our cache (one symbol a line) -> set of stock symbols."""
-    lines = [x for x in text.splitlines() if x.strip()]
-    out = set()
-    if lines and lines[0].strip().upper().startswith("UNDERLYING"):
-        for row in csv.reader(io.StringIO("\n".join(lines[1:]))):
-            if len(row) < 2:
-                continue
-            und, sym = row[0].strip().upper(), row[1].strip().upper()
-            if not sym or und.startswith("NIFTY") or sym in FO_INDEXES or sym == "SYMBOL":
-                continue
-            out.add(sym)
-        return out
-    for x in lines:
-        x = x.strip()
-        if not x.startswith("#"):
-            out.add(x.upper())
-    return out
-
-
 def load_fo_list(path=FO_CACHE, fetch=True):
-    """(set of F&O stock symbols or None, note). Cache refreshed when older than 7 days."""
-    have, age = None, None
-    if path and os.path.exists(path):
-        try:
-            with open(path, encoding="utf-8", errors="replace") as fh:
-                text = fh.read()
-            have = parse_fo_list(text)
-            m = re.match(r"#\s*fetched\s+(\d{4}-\d{2}-\d{2})", text)
-            if m:
-                age = (datetime.date.today() - datetime.date.fromisoformat(m.group(1))).days * 86400
-            else:
-                age = time.time() - os.path.getmtime(path)
-        except (OSError, ValueError):
-            have = None
-    if have and (age is not None and age <= FO_MAX_AGE or not fetch):
-        return have, ""
-    if not fetch:
-        return None, "no F&O list (%s) offline: using the stricter CAS rules" % path
-    try:
-        fresh = parse_fo_list(_fetch_text(FO_LIST_URL))
-        if not fresh:
-            raise OSError("empty list")
-    except OSError as e:
-        if have:
-            return have, "NSE's F&O list did not refresh (%s): using the cached one" % e
-        return None, "NSE's F&O list did not load (%s): using the stricter CAS rules" % e
-    try:
-        d = os.path.dirname(path)
-        if d:
-            os.makedirs(d, exist_ok=True)
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write("# fetched %s from %s\n" % (datetime.date.today().isoformat(), FO_LIST_URL))
-            fh.write("\n".join(sorted(fresh)) + "\n")
-    except OSError:
-        pass
-    return fresh, ""
+    return refresh_fo_list(path, _fetch_text if fetch else None)
 
 
 def cas_status(sym, flag=None, cfg=None, fo=None):
-    """True (CAS stock), False (not), None (unknown). --cas yes|no wins, then the config's
-    cas_symbols_extra / non_cas_symbols, then NSE's F&O list. BSE lines follow the NSE status."""
-    if flag:
-        f = str(flag).strip().lower()
-        if f in ("yes", "y", "true", "1"):
-            return True
-        if f in ("no", "n", "false", "0"):
-            return False
-        if f not in ("auto", ""):
-            raise _Err("--cas is yes, no or auto, not %r" % flag)
-    cfg = cfg or {}
-    s = sym.upper()
-    if s in [str(x).upper() for x in (cfg.get("non_cas_symbols") or [])]:
-        return False
-    if s in [str(x).upper() for x in (cfg.get("cas_symbols_extra") or [])]:
-        return True
-    if fo is None:
-        return None
-    return s in fo
+    try:
+        flag = parse_cas_flag(flag)
+    except ValueError as exc:
+        raise _Err(str(exc)) from exc
+    return shared_cas_status(sym, cfg=cfg, fo=fo, flag=flag)[0]
 
 
 def _broker_ts(text):
@@ -466,31 +354,13 @@ def D(x, what="a number"):
         raise PlanError("%s is not a number: %r" % (what, x))
 
 
-def tick_size(price):
-    """NSE tick size by price band (from Apr 15 2025; NSE reviews it monthly)."""
-    p = D(price)
-    if p < 250:
-        return Decimal("0.01")
-    if p < 1000:
-        return Decimal("0.05")
-    if p < 5000:
-        return Decimal("0.10")
-    if p < 10000:
-        return Decimal("0.50")
-    if p < 20000:
-        return Decimal("1.00")
-    return Decimal("5.00")
+def tick_size(price, *, day=None):
+    return decimal_tick_size(D(price), day=day)
 
 
-def round_to_tick(price, mode="nearest"):
+def round_to_tick(price, mode="nearest", *, day=None):
     """Round to the stock's tick: 'down', 'up' or 'nearest' (half up). Exact, in Decimal."""
-    p = D(price)
-    t = tick_size(p)
-    rounding = {"down": ROUND_FLOOR, "up": ROUND_CEILING, "nearest": ROUND_HALF_UP}[mode]
-    out = ((p / t).quantize(Decimal("1"), rounding=rounding) * t).quantize(PAISA)
-    if mode == "down" and out > 0 and tick_size(out) != t:     # crossed into a finer band: still on its grid
-        out = ((p / tick_size(out)).quantize(Decimal("1"), rounding=ROUND_FLOOR) * tick_size(out)).quantize(PAISA)
-    return out
+    return round_decimal(D(price), mode, day=day)
 
 
 def paise(x):
@@ -575,16 +445,13 @@ def r_label(r):
 
 
 def compute(entry, stop_rule, stop_param, target_rule, target_param, or_high=None, or_low=None,
-            atr=None, atr_bars=None, lower_circuit=None, tick=None):
+            atr=None, atr_bars=None, lower_circuit=None, tick=None, *, day=None):
     """The stop, the target and the risk, exact on the tick grid. Raises PlanError with the reason.
     tick: the instrument's own tick (a broker instrument lookup, e.g. Kite's search_instruments) instead of the NSE table."""
-    rt = round_to_tick
-    if tick is not None:
-        tk = D(tick)
+    tk = D(tick) if tick is not None else None
 
-        def rt(price, mode="nearest"):
-            r = {"down": ROUND_FLOOR, "up": ROUND_CEILING, "nearest": ROUND_HALF_UP}[mode]
-            return ((D(price) / tk).quantize(Decimal("1"), rounding=r) * tk).quantize(PAISA)
+    def rt(price, mode="nearest"):
+        return round_decimal(D(price), mode, tk, day=day)
     e = rt(entry, "nearest")
     if e <= 0:
         raise PlanError("the entry price must be above ₹0")
@@ -620,7 +487,7 @@ def compute(entry, stop_rule, stop_param, target_rule, target_param, or_high=Non
     raw = D(raw)
     stop = rt(raw, "down")
     if stop != raw:
-        tick_txt = "rounded down to the %s tick" % inr(D(tick) if tick is not None else tick_size(stop))
+        tick_txt = "rounded down to the %s tick" % inr(tk if tk is not None else tick_size(stop, day=day))
         detail = (detail + ", " + tick_txt) if detail else "%s %s" % (raw_inr(raw), tick_txt)
     if stop >= e:
         raise PlanError("the stop %s (%s) is at or above the entry %s: a long's stop goes under the entry"
@@ -633,7 +500,7 @@ def compute(entry, stop_rule, stop_param, target_rule, target_param, or_high=Non
                         % (inr(stop), inr(lower_circuit), inr(lower_circuit)))
     risk = e - stop
     floor_risk = e * MIN_RISK_PCT / 100
-    if risk < floor_risk or risk < (D(tick) if tick is not None else tick_size(e)):
+    if risk < floor_risk or risk < (tk if tk is not None else tick_size(e, day=day)):
         raise PlanError("the stop is %s under the entry, less than 0.05%% of the price (%s on %s) or one tick: "
                         "too tight to survive the spread, normal wiggle would stop you out. Widen it."
                         % (inr(risk), inr(floor_risk.quantize(PAISA, rounding=ROUND_HALF_UP)), inr(e)))
@@ -654,7 +521,7 @@ def compute(entry, stop_rule, stop_param, target_rule, target_param, or_high=Non
         t_label = "your price (%sR)" % ratio(rr)
     return {"entry": e, "stop": stop, "stop_label": label, "stop_detail": detail, "target": target,
             "target_r": target_param if target_rule == "r" else rr, "target_label": t_label,
-            "risk": risk, "reward_risk": rr, "tick": D(tick) if tick is not None else tick_size(e)}
+            "risk": risk, "reward_risk": rr, "tick": tk if tk is not None else tick_size(e, day=day)}
 
 
 # ---------------------------------------------------------------- price bands (circuit limits)
@@ -725,11 +592,11 @@ def sec_list(path=SEC_LIST_CACHE, fetch=True):
     return parse_sec_list(text), ""
 
 
-def circuits(prev_close, band):
+def circuits(prev_close, band, *, day=None):
     """(lower, upper) circuit for a band in percent: prev close x (1 -/+ band), on the tick grid
     (lower rounds up, upper rounds down: the prices that can actually trade)."""
     pc, b = D(prev_close), D(band)
-    return round_to_tick(pc * (1 - b / 100), "up"), round_to_tick(pc * (1 + b / 100), "down")
+    return round_to_tick(pc * (1 - b / 100), "up", day=day), round_to_tick(pc * (1 + b / 100), "down", day=day)
 
 
 # ---------------------------------------------------------------- bars for ATR and the previous close
@@ -972,7 +839,7 @@ def gather(a):
                 "or_high": a.or_high, "or_low": a.or_low, "or_minutes": a.or_minutes,
                 "prev_close": a.prev_close, "source": "flags"}
     else:
-        path = a.from_path or "trader-in/entry.json"
+        path = a.from_path or work_path("entry.json")
         doc = read_json(path, "entry (run /india-entry first, or give --symbol and --entry)")
         if str(doc.get("side") or "buy").lower() not in ("buy", "long"):
             raise PlanError("%s is a %s: this pack plans longs only" % (path, doc.get("side")))
@@ -1095,7 +962,7 @@ def band_info(a, info, day, chart, warnings):
             warnings.append("No previous close: give --prev-close to check the %s%% circuit." % num(D(band)))
     lower = upper = None
     if band is not None and pc is not None:
-        lower, upper = circuits(pc, band)
+        lower, upper = circuits(pc, band, day=day)
     return band if known else None, series, pc, lower, upper, ("flags" if a.band is not None else "sec_list") \
         if lower is not None else None
 
@@ -1163,7 +1030,7 @@ def build_plan(a, now_utc):
             chart = None
     band, series, pc, lower, upper, circuit_src = band_info(a, info, day, chart, warnings)
     c = compute(info["entry"], stop_rule, stop_param, target_rule, target_param, info["or_high"], info["or_low"],
-                atr, atr_n, lower, tick)
+                atr, atr_n, lower, tick, day=day)
     flat_by, flat_warns = resolve_flat_by(day, a.flat_by, cfg, entry_time, rules)
     warnings = flat_warns + warnings
     if upper is not None and c["entry"] >= upper * Decimal("0.99"):
@@ -1176,8 +1043,10 @@ def build_plan(a, now_utc):
     if info["or_high"] is not None and info["or_low"] is not None:
         orr = {"high": float(paise(info["or_high"])), "low": float(paise(info["or_low"])),
                "minutes": int(info["or_minutes"] or 15)}
+    created_at = now_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
     plan = {"created_by": "india-exit", "symbol": info["symbol"], "exchange": info["exchange"], "currency": "INR",
             "side": "buy", "date": day.isoformat(),
+            "rule_versions": rule_versions(day),
             "setup": info["setup"], "entry": float(c["entry"]),
             "entry_time": ampm(entry_time) if entry_time else None,
             "entry_bar": info["entry_bar"], "interval": info["interval"], "opening_range": orr,
@@ -1190,7 +1059,18 @@ def build_plan(a, now_utc):
             "prev_close": float(pc) if pc is not None else None, "band_pct": band, "series": series,
             "lower_circuit": float(lower) if lower is not None else None,
             "upper_circuit": float(upper) if upper is not None else None,
-            "stop_detail": c["stop_detail"], "created_at": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"), "note": NOTE}
+            "stop_detail": c["stop_detail"], "created_at": created_at, "note": NOTE,
+            "provenance": make_provenance(
+                source=info.get("entry_source") or "flags",
+                exchange=info["exchange"],
+                symbol=info["symbol"],
+                instrument_token=info.get("token") or info["symbol"],
+                exchange_timestamp=("%sT%s:00+05:30" % (day.isoformat(), ampm(entry_time))) if entry_time else created_at,
+                retrieval_timestamp=created_at,
+                timezone="Asia/Kolkata",
+                interval=info["interval"],
+                adjustment_status="unadjusted",
+            )}
     if series in ("BE", "BZ"):
         plan["product"] = "CNC"
     if atr is not None:
@@ -1250,6 +1130,8 @@ def describe(plan):
             plan["session_close"], "CAS stock" if plan.get("cas") else "non-CAS stock" if plan.get("cas") is False
             else "F&O list unknown, CAS rules"))
     out.append("Set before the entry. If price hits the stop, you are out; never move it further away.")
+    if plan.get("rule_versions"):
+        out.append("Rule versions: " + format_rule_versions(plan["rule_versions"]))
     out.append(NOTE)
     return out
 
@@ -1297,6 +1179,30 @@ def cmd_show(a):
     return 0
 
 
+def cmd_raise_stop(a):
+    plan = read_json(a.plan, "plan")
+    cur_stop = float(plan["stop"])
+    entry = float(plan["entry"])
+    cfg = read_config(a.config) if a.config and os.path.exists(a.config) else {}
+    try:
+        nxt = guard_stop_update(
+            cur_stop,
+            new_stop=a.stop,
+            entry=entry,
+            last_price=a.last_price,
+            auto_breakeven_1r=bool(cfg.get("auto_breakeven_1r", False)),
+        )
+    except ValueError as exc:
+        raise PlanError(str(exc)) from exc
+    plan["stop"] = nxt
+    if a.write:
+        with open(a.plan, "w", encoding="utf-8") as fh:
+            json.dump(plan, fh, indent=2, ensure_ascii=False)
+            fh.write("\n")
+    print("Stop for %s: %.2f -> %.2f" % (plan["symbol"], cur_stop, nxt))
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Exit Planner (india-exit): the stop and target before the entry.")
     sub = ap.add_subparsers(dest="cmd")
@@ -1329,26 +1235,38 @@ def main(argv=None):
                    help="saved broker instrument-lookup output, e.g. Kite's search_instruments: its tick and circuit limits win for that day")
     p.add_argument("--broker-ltp", metavar="FILE", help="saved broker LTP/quote output, e.g. Kite's get_ltp: the entry with --symbol")
     p.add_argument("--price", action="append", metavar="SYM=PRICE", help="a last price you give: the entry with --symbol")
-    p.add_argument("--config", default="trader-in/config.json")
+    p.add_argument("--config", default=work_path("config.json"))
     p.add_argument("--offline", metavar="PATH", help="saved Yahoo chart JSON for an atr stop or the previous close")
     p.add_argument("--now", help='pretend it is this India time, e.g. "2026-10-19 09:50"')
-    p.add_argument("--write", nargs="?", const="trader-in/plan.json", metavar="PATH",
+    p.add_argument("--write", nargs="?", const=work_path("plan.json"), metavar="PATH",
                    help="save the plan (default trader-in/plan.json)")
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("show", help="print the current plan")
-    p.add_argument("--plan", default="trader-in/plan.json")
+    p.add_argument("--plan", default=work_path("plan.json"))
     p.add_argument("--now")
     p.add_argument("--json", action="store_true")
+    p = sub.add_parser("raise-stop", help="raise stop or move to +1R break-even when enabled (never lowers stop)")
+    p.add_argument("--plan", default=work_path("plan.json"))
+    p.add_argument("--stop", type=float)
+    p.add_argument("--last-price", type=float)
+    p.add_argument("--config", default=work_path("config.json"))
+    p.add_argument("--write", action="store_true")
     a = ap.parse_args(argv)
     if not a.cmd:
         ap.print_help()
         return 1
     try:
-        return {"plan": cmd_plan, "show": cmd_show}[a.cmd](a)
+        return {"plan": cmd_plan, "show": cmd_show, "raise-stop": cmd_raise_stop}[a.cmd](a)
     except PlanError as e:
         print("exit.py: %s" % e, file=sys.stderr)
         return 1
 
 
 if __name__ == "__main__":
+    # The output carries the rupee sign: a Windows console (cp1252) cannot print it, so write UTF-8.
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
     sys.exit(main())

@@ -58,6 +58,10 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+# The shared package is a sibling of the skill folders.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+from india_core.paths import work_path  # noqa: E402
+
 IST = _dt.timezone(_dt.timedelta(hours=5, minutes=30))
 NSE = "https://www.nseindia.com"
 PIT_URL = NSE + "/api/corporates-pit"
@@ -703,7 +707,7 @@ def _parser():
     sub = ap.add_subparsers(dest="cmd")
 
     def files(p):
-        p.add_argument("--portfolio", default="trader-in/portfolio.json")
+        p.add_argument("--portfolio", default=work_path("portfolio.json"))
         p.add_argument("--tickers", nargs="*", help="also flag these symbols")
         p.add_argument("--json", action="store_true")
 
@@ -723,7 +727,7 @@ def _parser():
     p.add_argument("--kind", choices=["bulk", "block", "all"], default="all")
     p.add_argument("--investor", action="append", help="fuzzy client-name match; repeat")
     p.add_argument("--saved", action="store_true", help="match the saved investor list")
-    p.add_argument("--investors-file", default="trader-in/investors.json")
+    p.add_argument("--investors-file", default=work_path("investors.json"))
     p.add_argument("--symbol", action="append", help="only these NSE symbols; repeat")
     p.add_argument("--side", choices=["buy", "sell"])
     p.add_argument("--date", type=_iso_arg, help="one past day (history API)")
@@ -736,19 +740,19 @@ def _parser():
     p = sub.add_parser("investors", help="the saved list of investor names to follow")
     p.add_argument("op", choices=["list", "add", "remove"])
     p.add_argument("names", nargs="*")
-    p.add_argument("--investors-file", default="trader-in/investors.json")
+    p.add_argument("--investors-file", default=work_path("investors.json"))
 
     p = sub.add_parser("new", help="PIT filings and deals not seen at the last check")
     p.add_argument("--symbols", nargs="*", help="stocks to check for PIT filings "
                                                 "(default: what you hold + the watchlist)")
     p.add_argument("--investor", action="append")
-    p.add_argument("--investors-file", default="trader-in/investors.json")
-    p.add_argument("--watchlist", default="trader-in/watchlist.json")
+    p.add_argument("--investors-file", default=work_path("investors.json"))
+    p.add_argument("--watchlist", default=work_path("watchlist.json"))
     p.add_argument("--all-deals", action="store_true",
                    help="alert on every bulk/block deal, not only your names and stocks")
     p.add_argument("--no-pit", action="store_true")
     p.add_argument("--no-deals", action="store_true")
-    p.add_argument("--state", default="trader-in/state/insiders.json")
+    p.add_argument("--state", default=work_path("state/insiders.json"))
     p.add_argument("--today", type=_iso_arg, help="YYYY-MM-DD, for reproducible runs")
     p.add_argument("--dry-run", action="store_true", help="do not update the state file")
     p.add_argument("--offline", metavar="DIR",
@@ -952,4 +956,10 @@ def _run(args):
 
 
 if __name__ == "__main__":
+    # The output carries the rupee sign: a Windows console (cp1252) cannot print it, so write UTF-8.
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
     sys.exit(main())

@@ -2,3 +2,8 @@ trader-in/
 *.pyc
 __pycache__/
 .DS_Store
+# local settings and secrets: never committed (see docs/configuration.md)
+config/settings.json
+*.env
+!config/secrets.example.env
+secrets/

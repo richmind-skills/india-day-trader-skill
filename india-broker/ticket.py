@@ -45,6 +45,37 @@ import os
 import re
 import sys
 
+# The shared package is a sibling of the skill folders.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+from india_core.market import (  # noqa: E402
+    CAS_START,
+    format_rule_versions,
+    ist_to_utc,
+    round_to_tick,
+    rule_versions,
+    session_rules,
+    tick_size,
+    to_ist,
+)
+from india_core.paths import work_path  # noqa: E402
+from india_core.state import (  # noqa: E402
+    atomic_write_json,
+    ensure_order_intent_ids,
+    has_fill_id,
+    has_intent_status,
+    locked_file,
+    make_intent_id,
+    order_fingerprint,
+)
+from india_core.trading_config import (  # noqa: E402
+    live_lane_status,
+    paper_mode,
+    read_trading_config,
+    validate_artifact_mode,
+)
+from india_core.fo import cas_status, read_fo_list as load_fo_list
+from india_core.market import resolve_flat_by
+
 # Kite MCP (github.com/zerodha/kite-mcp-server, mcp/post_tools.go; hosted https://mcp.kite.trade/mcp v0.3.2,
 # tools/list read 2026-10-23). Same tuples as india-risk/check.py.
 KITE_FIELDS = ("variety", "exchange", "tradingsymbol", "transaction_type", "quantity", "product",
@@ -71,14 +102,6 @@ class TicketError(Exception):
 
 # ---------------------------------------------------------------- time (IST is UTC+05:30, no DST)
 
-def to_ist(utc):
-    return utc.replace(tzinfo=None) + datetime.timedelta(hours=5, minutes=30)
-
-
-def ist_to_utc(local):
-    return local.replace(tzinfo=None) - datetime.timedelta(hours=5, minutes=30)
-
-
 def parse_now(text):
     """ISO time -> naive UTC. A time without an offset is taken as IST."""
     if not text:
@@ -103,88 +126,8 @@ def ist_iso(now_utc):
 # trading ends at 15:15 and Zerodha squares off MIS at 15:12 (non-CAS: 15:30 and 15:25; ₹50 + GST an order).
 # Unknown CAS status uses the stricter CAS rules. Same block in india-budget, india-risk and india-broker.
 
-CAS_START = datetime.date(2026, 8, 3)
 SOURCE_WORDS = {"kite": "Kite, live", "kite-candles": "Kite candles", "yahoo": "Yahoo, free, can lag",
                 "plan": "the plan", "manual": "typed in", "limit": "the limit price"}
-
-
-def session_rules(cas, day):
-    """Session times for one symbol on one day. cas: True / False / None (unknown -> strict)."""
-    if isinstance(day, str):
-        day = datetime.date.fromisoformat(day[:10])
-    strict = cas is not False and day >= CAS_START
-    return {
-        "open": "09:15",
-        "close": "15:15" if strict else "15:30",        # end of continuous trading
-        "square_off": "15:12" if strict else "15:25",   # Zerodha MIS auto square-off
-        "flat_by_default": "15:00" if strict else "15:10",
-        "no_entries_after_default": "14:45",
-        "bars_5m": 72 if strict else 75,
-        "cas": cas, "label": "CAS stock (F&O): continuous trading ends 15:15, Zerodha squares off MIS at 15:12"
-                             if strict else "non-CAS stock: trades to 15:30, Zerodha squares off MIS at 15:25",
-    }
-
-
-def load_fo_list(path):
-    """trader-in/fo_list.txt (one symbol a line, first line '# fetched YYYY-MM-DD') or NSE's fo_mktlots.csv
-    -> (set of CAS symbols, fetched date or None). Index rows (UNDERLYING starting with NIFTY) are skipped."""
-    if not path or not os.path.exists(path):
-        return None, None
-    syms, fetched = set(), None
-    with open(path, encoding="utf-8", errors="replace") as fh:
-        lines = fh.read().splitlines()
-    if path.lower().endswith(".csv") or (lines and "," in lines[0]):
-        for line in lines:
-            cells = [c.strip() for c in line.split(",")]
-            if len(cells) < 2 or not cells[1] or cells[1].upper() == "SYMBOL":
-                continue
-            if cells[0].upper().startswith("NIFTY") or cells[0].upper() == "UNDERLYING":
-                continue
-            syms.add(cells[1].upper())
-        m = re.search(r"(\d{4}-\d{2}-\d{2})", os.path.basename(path))
-        fetched = m.group(1) if m else None
-    else:
-        for line in lines:
-            line = line.strip()
-            if line.startswith("#"):
-                m = re.search(r"(\d{4}-\d{2}-\d{2})", line)
-                if m and not fetched:
-                    fetched = m.group(1)
-            elif line:
-                syms.add(line.upper())
-    return syms, fetched
-
-
-def cas_status(sym, plan=None, cfg=None, fo=None, flag=None):
-    """(True / False / None, where it came from) for a symbol. Order: --cas, the plan, the config lists,
-    the F&O list; else None (unknown -> the strict rules)."""
-    sym = str(sym or "").upper()
-    if flag in ("yes", "no"):
-        return flag == "yes", "--cas %s" % flag
-    if isinstance(plan, dict) and isinstance(plan.get("cas"), bool):
-        return plan["cas"], "the plan"
-    cfg = cfg or {}
-    if sym in {str(s).upper() for s in cfg.get("non_cas_symbols") or []}:
-        return False, "non_cas_symbols in the config"
-    if sym in {str(s).upper() for s in cfg.get("cas_symbols_extra") or []}:
-        return True, "cas_symbols_extra in the config"
-    if fo is not None:
-        return sym in fo, "the NSE F&O list"
-    return None, "unknown (no F&O list): the stricter CAS rules apply"
-
-
-def resolve_flat_by(value, rules):
-    """(HH:MM, warning or None). "auto" or empty -> the symbol's flat_by_default; a time at or after the
-    square-off is clamped to the default."""
-    v = str(value or "auto").strip()
-    if v.lower() == "auto":
-        return rules["flat_by_default"], None
-    if not re.match(r"^([01]\d|2[0-3]):[0-5]\d$", v):
-        return rules["flat_by_default"], "flat_by %r is not HH:MM: using %s" % (value, rules["flat_by_default"])
-    if v >= rules["square_off"]:
-        return rules["flat_by_default"], ("flat_by %s is at or after Zerodha's %s MIS square-off for this stock: "
-                                          "using %s" % (v, rules["square_off"], rules["flat_by_default"]))
-    return v, None
 
 
 def _kite_key(key):
@@ -262,30 +205,6 @@ def load_kite_instrument(path):
 
 # ---------------------------------------------------------------- ticks and money
 
-def tick_size(price):
-    """NSE tick size by price band (from Apr 15 2025; NSE reviews it monthly)."""
-    if price < 250:
-        return 0.01
-    if price < 1000:
-        return 0.05
-    if price < 5000:
-        return 0.10
-    if price < 10000:
-        return 0.50
-    if price < 20000:
-        return 1.00
-    return 5.00
-
-
-def round_to_tick(price, mode="nearest"):
-    """Round to the stock's tick: 'down', 'up' or 'nearest'. Works in paise so 1215.35 stays exact."""
-    t = int(round(tick_size(price) * 100))
-    p = round(price * 100, 4)
-    n = p / t
-    k = math.floor(n + 1e-9) if mode == "down" else math.ceil(n - 1e-9) if mode == "up" else math.floor(n + 0.5)
-    return round(k * t / 100.0, 2)
-
-
 def inr(x):
     """Rupees with Indian digit grouping: 123456.78 -> '₹1,23,456.78'."""
     x = float(x)
@@ -341,14 +260,7 @@ def read_json(path, what, required=True):
 
 
 def write_json(path, data):
-    d = os.path.dirname(path)
-    if d:
-        os.makedirs(d, exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(data, fh, indent=2, ensure_ascii=False)
-        fh.write("\n")
-    os.replace(tmp, path)
+    atomic_write_json(path, data)
 
 
 def rec_day(rec):
@@ -373,12 +285,7 @@ def exit_core(order):
 
 def fingerprint(order):
     """Same function as india-risk/check.py: identifies the exact order (entry + exit legs)."""
-    core = {k: order[k] for k in KITE_FIELDS if k in order and order[k] is not None}
-    ex = exit_core(order)
-    if ex:
-        core["exit_plan"] = ex
-    blob = json.dumps(core, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+    return order_fingerprint(order)
 
 
 def _typed(k, v):
@@ -553,7 +460,7 @@ def risk_verdict(risk, fp, today):
     return None, "this exact order was not in the last risk check (it changed or is new); run check.py again"
 
 
-def status_of(order, risk, state, today):
+def status_of(order, risk, state, today, *, stop_active=False):
     """(ready, label, risk_result)"""
     fp = fingerprint(order)
     rv, why = risk_verdict(risk, fp, today)
@@ -561,6 +468,8 @@ def status_of(order, risk, state, today):
         return False, "NOT READY: " + why, None
     if rv.get("verdict") != "PASS":
         return False, "BLOCKED by india-risk: " + "; ".join(rv.get("reasons", [])), rv
+    if stop_active and kind_of(order, rv) == "entry":
+        return False, "BLOCKED by kill switch: STOP file present", rv
     rec = latest(state, fp, today)
     if rec:
         st = rec.get("status")
@@ -607,24 +516,49 @@ def _kite(a):
     return out
 
 
-def render(order, idx, total, cfg, risk, state, today, kite=None):
-    ready, label, rv = status_of(order, risk, state, today)
-    paper = cfg.get("paper", True)
-    acct = "PAPER (simulated here, nothing goes to Zerodha)" if paper else "LIVE ACCOUNT, REAL MONEY"
-    lines = ["ORDER %d of %d, %s, Zerodha Kite" % (idx, total, acct)]
+def _stop_active(config_path):
+    if not config_path:
+        return False
+    return os.path.exists(os.path.join(os.path.dirname(os.path.abspath(config_path)), "STOP"))
+
+
+def render(order, idx, total, cfg, risk, state, today, kite=None, now=None, config_path=None):
+    ready, label, rv = status_of(order, risk, state, today, stop_active=_stop_active(config_path))
+    armed_live, lane = live_lane_status(config_path, cfg, now_utc=now)
+    paper = not armed_live
+    if paper_mode(cfg):
+        acct = "PAPER (simulated here, nothing goes to Zerodha)"
+        lane_banner = "LANE: PAPER"
+    elif lane == "shadow":
+        acct = "SHADOW (live path check, non-executable)"
+        lane_banner = "LANE: SHADOW"
+    elif armed_live:
+        acct = "LIVE ACCOUNT, REAL MONEY"
+        lane_banner = "LANE: LIVE ACCOUNT, REAL MONEY"
+    else:
+        acct = "PAPER (live mode disarmed or expired)"
+        lane_banner = "LANE: PAPER"
+    lines = ["ORDER %d of %d, %s, Zerodha Kite [%s]" % (idx, total, acct, lane_banner)]
     for part in plain_parts(order):
         lines.append("  " + part)
     if order.get("why"):
         lines.append("  why: " + order["why"])
     lines.append("  " + ltp_line(order, kite, paper)[0])
     lines.append("  " + label)
+    versions = (rv or {}).get("rule_versions")
+    if versions:
+        lines.append("  Risk rule versions: " + format_rule_versions(versions))
     for w in (rv or {}).get("warnings", []):
         lines.append("  note: " + w)
     if paper:
-        lines.append("  Paper: after your yes, ticket.py records a simulated fill. No Kite call is made.")
-        lines.append("  These are the calls a live account would make:")
-    else:
-        lines.append("  Step 1, Claude calls Kite MCP:")
+        if lane == "shadow":
+            lines.append("  Shadow: live ticket checked, executable=false. No Kite call is made.")
+        else:
+            lines.append("  Paper: after your yes, ticket.py records a simulated fill. No Kite call is made.")
+        if ready and paper_mode(cfg):
+            lines.append('  Reply "yes" to simulate this order, or "no" to skip it.')
+        return "\n".join(lines), ready
+    lines.append("  Step 1, Claude calls Kite MCP:")
     lines.extend(_call_lines("place_order", tool_input(order)))
     calls = exit_calls(order)
     if calls:
@@ -637,85 +571,131 @@ def render(order, idx, total, cfg, risk, state, today, kite=None):
             lines.append("  Zerodha has no bracket orders: when the stop or the target fills, cancel the other "
                          "one at once (cancel_order).")
     if ready:
-        lines.append("  Reply \"yes\" to place this one order, or \"no\" to skip it.")
-        if not paper:
-            lines.append("  Claude's own card then asks again: Allow once places it, Deny stops it.")
+        lines.append("  Reply \"yes\" to place this one order, or \"no" + "\" to skip it.")
+        lines.append("  Claude's own card then asks again: Allow once places it, Deny stops it.")
     return "\n".join(lines), ready
 
 
-def ticket_json(order, idx, cfg, risk, state, today, kite=None):
-    ready, label, rv = status_of(order, risk, state, today)
+def ticket_json(order, idx, cfg, risk, state, today, kite=None, now=None, config_path=None):
+    ready, label, rv = status_of(order, risk, state, today, stop_active=_stop_active(config_path))
     loss, stop = max_loss(order)
-    lt, lp = ltp_line(order, kite, cfg.get("paper", True))
-    return {"index": idx, "ready": ready, "status": label, "plain": plain(order),
-            "fingerprint": fingerprint(order), "paper": bool(cfg.get("paper", True)),
-            "broker": cfg.get("broker", "zerodha"), "tool": "place_order", "tool_input": tool_input(order),
-            "exit_calls": [{"tool": t, "tool_input": a} for t, a in exit_calls(order)],
+    armed_live, lane = live_lane_status(config_path, cfg, now_utc=now)
+    paper = not armed_live
+    _, lp = ltp_line(order, kite, paper)
+    fp = fingerprint(order)
+    return {"index": idx, "intent_id": order.get("intent_id") or make_intent_id(today, idx, fp),
+            "ready": ready, "status": label, "plain": plain(order),
+            "rule_versions": (rv or {}).get("rule_versions"),
+            "fingerprint": fp, "paper": paper_mode(cfg), "lane": lane,
+            "executable": bool(armed_live and ready),
+            "broker": cfg.get("broker", "zerodha"),
+            "tool": "place_order" if armed_live else None,
+            "tool_input": tool_input(order) if armed_live else None,
+            "exit_calls": [{"tool": t, "tool_input": a} for t, a in exit_calls(order)] if armed_live else [],
             "why": order.get("why", ""), "max_loss": loss, "stop": stop,
             "last_price": lp, "last_price_source": "Kite, live (get_ltp)" if lp is not None else None}
 
 
 # ---------------------------------------------------------------- fills -> portfolio
 
-def apply_fill(portfolio_path, cfg, symbol, side, qty, price, date, exchange="NSE", product=None):
+def apply_fill(portfolio_path, cfg, symbol, side, qty, price, date, exchange="NSE", product=None, fill_id=None):
     """Record a filled order in trader-in/portfolio.json: cash and shares, with a cost-basis lot per buy
-    (oldest lots are relieved first on a sell). Whole shares only."""
-    pf = read_json(portfolio_path, "portfolio", required=False)
-    if pf is None:
-        budget = cfg.get("budget")
-        if not budget:
-            raise TicketError("no %s yet and no budget in the config to start it from" % portfolio_path)
-        pf = {"currency": "INR", "cash": float(budget), "positions": []}
+    (oldest lots are relieved first on a sell). Whole shares only. Idempotent when fill_id is given."""
     symbol = symbol.upper()
     qty, price = float(qty), float(price)
     if qty <= 0 or price <= 0 or qty != int(qty):
         raise TicketError("a fill needs a positive whole-share qty and a positive price")
     qty = int(qty)
     cost = round(qty * price, 2)
-    pos = None
-    for p in pf.setdefault("positions", []):
-        if str(p.get("ticker", "")).upper() == symbol:
-            pos = p
-    if side == "buy":
-        if pos is None:
-            pos = {"ticker": symbol, "exchange": exchange, "product": product or cfg.get("product", "MIS"),
-                   "shares": 0, "lots": []}
-            pf["positions"].append(pos)
-        lots = pos.setdefault("lots", [])
-        lots.append({"id": "%s-%d" % (symbol, len(lots) + 1), "date": date, "shares": qty, "cost": cost})
-        pos["shares"] = int(pos.get("shares", 0)) + qty
-        pf["cash"] = round(float(pf.get("cash", 0)) - cost, 2)
-    else:
-        if pos is None or float(pos.get("shares", 0)) < qty:
-            raise TicketError("cannot record selling %d %s: the portfolio holds %s"
-                              % (qty, symbol, pos.get("shares", 0) if pos else 0))
-        left = qty
-        for lot in sorted(pos.get("lots", []), key=lambda l: l.get("date", "")):
-            if left <= 0:
-                break
-            take = min(left, int(lot["shares"]))
-            per = float(lot["cost"]) / float(lot["shares"]) if float(lot["shares"]) else 0
-            lot["cost"] = round(float(lot["cost"]) - per * take, 2)
-            lot["shares"] = int(lot["shares"]) - take
-            left -= take
-        pos["lots"] = [l for l in pos.get("lots", []) if int(l["shares"]) > 0]
-        pos["shares"] = int(pos["shares"]) - qty
-        if pos["shares"] <= 0:
-            pf["positions"].remove(pos)
-        pf["cash"] = round(float(pf.get("cash", 0)) + cost, 2)
-    write_json(portfolio_path, pf)
-    return pf
+    with locked_file(portfolio_path):
+        pf = read_json(portfolio_path, "portfolio", required=False)
+        if pf is None:
+            budget = cfg.get("budget")
+            if not budget:
+                raise TicketError("no %s yet and no budget in the config to start it from" % portfolio_path)
+            pf = {"currency": "INR", "cash": float(budget), "positions": []}
+        if fill_id and has_fill_id(pf, fill_id):
+            return pf
+        pos = None
+        for p in pf.setdefault("positions", []):
+            if str(p.get("ticker", "")).upper() == symbol:
+                pos = p
+        if side == "buy":
+            if pos is None:
+                pos = {"ticker": symbol, "exchange": exchange, "product": product or cfg.get("product", "MIS"),
+                       "shares": 0, "lots": []}
+                pf["positions"].append(pos)
+            lots = pos.setdefault("lots", [])
+            lots.append({"id": "%s-%d" % (symbol, len(lots) + 1), "date": date, "shares": qty, "cost": cost})
+            pos["shares"] = int(pos.get("shares", 0)) + qty
+            pf["cash"] = round(float(pf.get("cash", 0)) - cost, 2)
+        else:
+            if pos is None or float(pos.get("shares", 0)) < qty:
+                raise TicketError("cannot record selling %d %s: the portfolio holds %s"
+                                  % (qty, symbol, pos.get("shares", 0) if pos else 0))
+            left = qty
+            for lot in sorted(pos.get("lots", []), key=lambda l: l.get("date", "")):
+                if left <= 0:
+                    break
+                take = min(left, int(lot["shares"]))
+                per = float(lot["cost"]) / float(lot["shares"]) if float(lot["shares"]) else 0
+                lot["cost"] = round(float(lot["cost"]) - per * take, 2)
+                lot["shares"] = int(lot["shares"]) - take
+                left -= take
+            pos["lots"] = [l for l in pos.get("lots", []) if int(l["shares"]) > 0]
+            pos["shares"] = int(pos["shares"]) - qty
+            if pos["shares"] <= 0:
+                pf["positions"].remove(pos)
+            pf["cash"] = round(float(pf.get("cash", 0)) + cost, 2)
+        if fill_id:
+            pf.setdefault("applied_fills", []).append(fill_id)
+        write_json(portfolio_path, pf)
+        return pf
 
 
-def log_fill(state_path, now, today, symbol, side, qty, price, paper=False):
-    state = load_state(state_path)
-    rec = {"at": ist_iso(now), "date": today, "status": "filled", "symbol": symbol.upper(), "side": side,
-           "qty": int(float(qty)), "price": float(price),
-           "plain": "%s %s %s at %s" % (side.upper(), _n(qty), symbol.upper(), _p(price))}
-    if paper:
-        rec["paper_fill"] = True
-    state.setdefault("orders", []).append(rec)
-    write_json(state_path, state)
+def log_fill(state_path, now, today, symbol, side, qty, price, paper=False, intent_id=None, fill_id=None):
+    with locked_file(state_path):
+        state = load_state(state_path)
+        orders_list = state.setdefault("orders", [])
+        if fill_id and any(r.get("fill_id") == fill_id for r in orders_list):
+            return state
+        if intent_id and has_intent_status(state, intent_id, "filled"):
+            return state
+        rec = {"at": ist_iso(now), "date": today, "status": "filled", "symbol": symbol.upper(), "side": side,
+               "qty": int(float(qty)), "price": float(price),
+               "rule_versions": rule_versions(today),
+               "plain": "%s %s %s at %s" % (side.upper(), _n(qty), symbol.upper(), _p(price))}
+        if intent_id:
+            rec["intent_id"] = intent_id
+        if fill_id:
+            rec["fill_id"] = fill_id
+        if paper:
+            rec["paper_fill"] = True
+        orders_list.append(rec)
+        write_json(state_path, state)
+        return state
+
+
+def replay_events(events, state_path, portfolio_path, cfg):
+    """Apply a sequence of order/fill events idempotently to state and portfolio."""
+    for ev in events:
+        intent_id = ev.get("intent_id")
+        status = ev.get("status")
+        if status == "filled":
+            fill_id = ev.get("fill_id") or ("%s:fill:%s" % (intent_id or ev.get("symbol"), ev.get("at", "")))
+            apply_fill(portfolio_path, cfg, ev["symbol"], ev["side"], ev["qty"], ev["price"],
+                       ev["date"], ev.get("exchange", "NSE"), ev.get("product"), fill_id=fill_id)
+            now = parse_now(ev.get("at"))
+            log_fill(state_path, now, ev["date"], ev["symbol"], ev["side"], ev["qty"], ev["price"],
+                     paper=bool(ev.get("paper_fill")), intent_id=intent_id, fill_id=fill_id)
+        elif status:
+            with locked_file(state_path):
+                state = load_state(state_path)
+                if intent_id and has_intent_status(state, intent_id, status):
+                    continue
+                state.setdefault("orders", []).append(dict(ev))
+                write_json(state_path, state)
+    return load_state(state_path), read_json(portfolio_path, "portfolio", required=False)
 
 
 # ---------------------------------------------------------------- commands
@@ -733,8 +713,10 @@ def _load(a):
     orders = doc.get("orders", doc) if isinstance(doc, dict) else doc
     if not isinstance(orders, list) or not orders:
         raise TicketError("no orders in %s" % a.orders)
-    cfg = read_json(a.config, "config", required=False) or {}
+    cfg = read_trading_config(a.config, lane=getattr(a, "lane", None))
     risk = read_json(a.risk, "risk check", required=False)
+    validate_artifact_mode(doc, cfg, "Order file")
+    validate_artifact_mode(risk, cfg, "Risk check")
     state = load_state(a.state)
     now, today = _clock(a)
     return orders, cfg, risk, state, today, now
@@ -748,17 +730,46 @@ def _pick(orders, index):
     return orders[index - 1]
 
 
+def record_shadow_check(working_dir, order, ready, label, lp, now):
+    """Log shadow live-path rehearsal check without placing any order (REQ-TOG-05)."""
+    from india_core.state import append_jsonl
+    shadow_path = os.path.join(working_dir, "live", "shadow.jsonl")
+    passed = bool(ready and lp is not None)
+    reasons = []
+    if not ready:
+        reasons.append(label)
+    if lp is None:
+        reasons.append("missing live broker LTP for shadow check")
+    rec = {
+        "at": ist_iso(now),
+        "symbol": str(order.get("tradingsymbol") or "").upper(),
+        "lane": "shadow",
+        "executable": False,
+        "passed": passed,
+        "last_price": lp,
+        "reasons": reasons,
+    }
+    append_jsonl(shadow_path, rec)
+    return rec
+
+
 def cmd_show(a):
     orders, cfg, risk, state, today, now = _load(a)
     picks = [(a.index, _pick(orders, a.index))] if a.index else list(enumerate(orders, 1))
     kite = _kite(a)
+    _, lane = live_lane_status(a.config, cfg, now_utc=now)
+    if lane == "shadow" and a.config:
+        wdir = os.path.dirname(os.path.abspath(a.config))
+        for i, o in picks:
+            t = ticket_json(o, i, cfg, risk, state, today, kite, now=now, config_path=a.config)
+            record_shadow_check(wdir, o, t["ready"], t["status"], t["last_price"], now)
     if a.json:
-        out = [ticket_json(o, i, cfg, risk, state, today, kite) for i, o in picks]
+        out = [ticket_json(o, i, cfg, risk, state, today, kite, now=now, config_path=a.config) for i, o in picks]
         print(json.dumps(out[0] if a.index else out, indent=2, ensure_ascii=False))
         return 0 if any(t["ready"] for t in out) else 1
     blocks, any_ready = [], False
     for i, o in picks:
-        text, ready = render(o, i, len(orders), cfg, risk, state, today, kite)
+        text, ready = render(o, i, len(orders), cfg, risk, state, today, kite, now=now, config_path=a.config)
         blocks.append(text)
         any_ready = any_ready or ready
     print("\n\n".join(blocks))
@@ -769,11 +780,14 @@ def cmd_show(a):
 
 def _record(order, a, now, today, rv, cfg, status, extra=None):
     loss, stop = max_loss(order)
-    rec = {"at": ist_iso(now), "date": today, "index": a.index, "fingerprint": fingerprint(order),
+    fp = fingerprint(order)
+    intent_id = order.get("intent_id") or make_intent_id(today, a.index, fp)
+    rec = {"at": ist_iso(now), "date": today, "index": a.index, "intent_id": intent_id, "fingerprint": fp,
            "symbol": str(order.get("tradingsymbol", "")).upper(), "exchange": order.get("exchange", "NSE"),
            "side": str(order.get("transaction_type", "")).lower(), "qty": order.get("quantity"),
            "product": order.get("product"), "kind": kind_of(order, rv), "max_loss": loss, "stop": stop,
            "plain": plain(order), "status": status, "paper": bool(cfg.get("paper", True)),
+           "rule_versions": (rv or {}).get("rule_versions") or rule_versions(today),
            "broker": cfg.get("broker", "zerodha")}
     rec.update(extra or {})
     return rec
@@ -782,14 +796,20 @@ def _record(order, a, now, today, rv, cfg, status, extra=None):
 def cmd_approve(a):
     orders, cfg, risk, state, today, now = _load(a)
     order = _pick(orders, a.index)
-    ready, label, rv = status_of(order, risk, state, today)
+    why_line = str(getattr(a, "why", None) or order.get("why") or "").strip()
+    if not why_line:
+        raise TicketError("approve requires a one-line --why (or order why) reason")
+    ready, label, rv = status_of(order, risk, state, today, stop_active=_stop_active(a.config))
     if not ready:
         raise TicketError("order %d is not ready: %s" % (a.index, label))
     ok, why = parse_yes(a.reply, order, [o.get("tradingsymbol", "") for o in orders])
     if not ok:
         print("Not recorded: %s. Ask the user again with the ticket for order %d." % (why, a.index))
         return 1
-    state.setdefault("orders", []).append(_record(order, a, now, today, rv, cfg, "approved", {"reply": a.reply}))
+    intent_id = order.get("intent_id") or make_intent_id(today, a.index, fingerprint(order))
+    if has_intent_status(state, intent_id, "approved"):
+        raise TicketError("order %d (%s) was already approved today (idempotent duplicate blocked)" % (a.index, intent_id))
+    state.setdefault("orders", []).append(_record(order, a, now, today, rv, cfg, "approved", {"reply": a.reply, "why": why_line}))
     kite = _kite(a)
     if cfg.get("paper", True):
         price, src = _f(a.fill_price), "typed in"
@@ -803,14 +823,21 @@ def cmd_approve(a):
             price, src = _f((order.get("plan") or {}).get("entry")) or (rv or {}).get("entry_ref"), "the plan's entry"
         if not price:
             raise TicketError("paper fill needs a price: pass --fill-price (Kite get_ltp, or india-alerts quote)")
-        price = round_to_tick(price)
-        state["orders"].append(_record(order, a, now, today, rv, cfg, "placed",
-                                       {"paper_fill": True, "broker_order_id": "PAPER-%s-%d" % (today, a.index)}))
-        write_json(a.state, state)
+        price = round_to_tick(price, day=today)
+        fill_id = "%s:fill" % intent_id
+        with locked_file(a.state):
+            st_cur = load_state(a.state)
+            if has_intent_status(st_cur, intent_id, "placed"):
+                raise TicketError("order %d (%s) was already placed today" % (a.index, intent_id))
+            st_cur.setdefault("orders", []).append(_record(order, a, now, today, rv, cfg, "approved", {"reply": a.reply, "why": why_line}))
+            st_cur["orders"].append(_record(order, a, now, today, rv, cfg, "placed",
+                                            {"paper_fill": True, "broker_order_id": "PAPER-%s-%d" % (today, a.index)}))
+            write_json(a.state, st_cur)
         side = str(order.get("transaction_type", "")).lower()
         apply_fill(a.portfolio, cfg, order["tradingsymbol"], side, order["quantity"], price, today,
-                   order.get("exchange", "NSE"), order.get("product"))
-        log_fill(a.state, now, today, order["tradingsymbol"], side, order["quantity"], price, paper=True)
+                   order.get("exchange", "NSE"), order.get("product"), fill_id=fill_id)
+        log_fill(a.state, now, today, order["tradingsymbol"], side, order["quantity"], price,
+                 paper=True, intent_id=intent_id, fill_id=fill_id)
         print("Recorded your yes for order %d: %s." % (a.index, plain(order)))
         print("PAPER: simulated fill, %s %s %s at %s (%s), recorded in %s. Nothing was sent to Zerodha."
               % (side.upper(), _n(order["quantity"]), order["tradingsymbol"], _p(price), src, a.portfolio))
@@ -820,7 +847,16 @@ def cmd_approve(a):
                   "When one rings, record it: ticket.py fill --symbol %s --side sell --qty %s --price P"
                   % (_p(stop), _p(target), order["tradingsymbol"], _n(order["quantity"])))
         return 0
-    write_json(a.state, state)
+    armed_live, lane = live_lane_status(a.config, cfg, now_utc=now)
+    if not armed_live and not paper_mode(cfg):
+        raise TicketError("live lane is not armed (mode: %s); cannot emit a live order" % lane)
+    with locked_file(a.state):
+        st_cur = load_state(a.state)
+        if has_intent_status(st_cur, intent_id, "approved"):
+            raise TicketError("order %d (%s) was already approved today (idempotent duplicate blocked)"
+                              % (a.index, intent_id))
+        st_cur.setdefault("orders", []).append(_record(order, a, now, today, rv, cfg, "approved", {"reply": a.reply, "why": why_line}))
+        write_json(a.state, st_cur)
     print("Recorded your yes for order %d: %s." % (a.index, plain(order)))
     lt = ltp_line(order, kite, False)[0]
     print(lt[0].upper() + lt[1:] + ".")
@@ -834,12 +870,17 @@ def cmd_approve(a):
 def cmd_decline(a):
     orders, cfg, risk, state, today, now = _load(a)
     order = _pick(orders, a.index)
-    state.setdefault("orders", []).append({
-        "at": ist_iso(now), "date": today, "index": a.index, "fingerprint": fingerprint(order),
-        "symbol": str(order.get("tradingsymbol", "")).upper(),
-        "side": str(order.get("transaction_type", "")).lower(), "plain": plain(order),
-        "status": "declined", "reply": a.reply or "no"})
-    write_json(a.state, state)
+    fp = fingerprint(order)
+    intent_id = order.get("intent_id") or make_intent_id(today, a.index, fp)
+    with locked_file(a.state):
+        st_cur = load_state(a.state)
+        if not has_intent_status(st_cur, intent_id, "declined"):
+            st_cur.setdefault("orders", []).append({
+                "at": ist_iso(now), "date": today, "index": a.index, "intent_id": intent_id, "fingerprint": fp,
+                "symbol": str(order.get("tradingsymbol", "")).upper(),
+                "side": str(order.get("transaction_type", "")).lower(), "plain": plain(order),
+                "status": "declined", "reply": a.reply or "no", "rule_versions": rule_versions(today)})
+            write_json(a.state, st_cur)
     print("Recorded: you said no to order %d (%s). Nothing was sent." % (a.index, plain(order)))
     return 0
 
@@ -863,26 +904,35 @@ def cmd_result(a):
     order = _pick(orders, a.index)
     if cfg.get("paper", True):
         raise TicketError("paper account: approve already recorded the simulated fill; there is no Kite result")
+    armed_live, lane = live_lane_status(a.config, cfg, now_utc=now)
+    if not armed_live:
+        raise TicketError("live lane is not armed (mode: %s); cannot record a live broker result" % lane)
     fp = fingerprint(order)
     rec = latest(state, fp, today)
     if not rec or rec.get("status") != "approved":
         raise TicketError("order %d has no yes recorded today; a result can only follow an approval" % a.index)
-    new = {"at": ist_iso(now), "date": today, "index": a.index, "fingerprint": fp, "symbol": rec["symbol"],
-           "side": rec["side"], "plain": rec["plain"], "status": a.status}
-    for k in ("exchange", "qty", "product", "kind", "max_loss", "stop", "paper", "broker"):
+    intent_id = rec.get("intent_id") or order.get("intent_id") or make_intent_id(today, a.index, fp)
+    new = {"at": ist_iso(now), "date": today, "index": a.index, "intent_id": intent_id, "fingerprint": fp,
+           "symbol": rec["symbol"], "side": rec["side"], "plain": rec["plain"], "status": a.status}
+    for k in ("exchange", "qty", "product", "kind", "max_loss", "stop", "paper", "broker", "rule_versions"):
         if rec.get(k) is not None:
             new[k] = rec[k]
     if a.broker_id:
         new["broker_order_id"] = a.broker_id
     if a.note:
         new["note"] = a.note
-    state["orders"].append(new)
-    write_json(a.state, state)
+    with locked_file(a.state):
+        st_cur = load_state(a.state)
+        if not has_intent_status(st_cur, intent_id, a.status):
+            st_cur.setdefault("orders", []).append(new)
+            write_json(a.state, st_cur)
     print("Recorded order %d as %s." % (a.index, a.status))
     if a.status == "placed" and a.filled_qty and a.filled_price:
+        fill_id = "%s:fill:%s" % (intent_id, a.broker_id or "live")
         apply_fill(a.portfolio, cfg, rec["symbol"], rec["side"], a.filled_qty, a.filled_price, today,
-                   rec.get("exchange", "NSE"), rec.get("product"))
-        log_fill(a.state, now, today, rec["symbol"], rec["side"], a.filled_qty, a.filled_price)
+                   rec.get("exchange", "NSE"), rec.get("product"), fill_id=fill_id)
+        log_fill(a.state, now, today, rec["symbol"], rec["side"], a.filled_qty, a.filled_price,
+                 intent_id=intent_id, fill_id=fill_id)
         print("Added the fill to %s." % a.portfolio)
         if rec.get("kind") == "entry":
             print_exits(order, _f(a.filled_price))
@@ -897,21 +947,26 @@ def cmd_exits(a):
     order = _pick(orders, a.index)
     if not is_entry_with_exits(order):
         raise TicketError("order %d has no exit plan" % a.index)
-    if cfg.get("paper", True):
+    armed_live, lane = live_lane_status(a.config, cfg, now_utc=now)
+    if not armed_live:
         stop, _, target = legs(order)
-        print("PAPER: no Kite calls. The stop %s and target %s are simulated: india-alerts watches them; "
-              "record the one that hits with ticket.py fill." % (_p(stop), _p(target)))
+        print("%s: no Kite calls. The stop %s and target %s are non-executable: india-alerts watches them; "
+              "record the one that hits with ticket.py fill." % (lane.upper(), _p(stop), _p(target)))
         return 0
     print_exits(order, _f(a.last_price))
     return 0
 
 
 def cmd_fill(a):
-    cfg = read_json(a.config, "config", required=False) or {}
+    cfg = read_trading_config(a.config, lane=getattr(a, "lane", None))
     now = parse_now(a.now)
     date = a.date or to_ist(now).date().isoformat()
     if not re.match(r"^\d{4}-\d{2}-\d{2}$", date):
         raise TicketError("--date wants a date like 2026-10-19")
+    try:
+        datetime.date.fromisoformat(date)
+    except ValueError as exc:
+        raise TicketError("--date must be a valid calendar date") from exc
     pf = apply_fill(a.portfolio, cfg, a.symbol, a.side, a.qty, a.price, date, a.exchange)
     log_fill(a.state, now, date, a.symbol, a.side, a.qty, a.price, paper=bool(cfg.get("paper", True)))
     print("Recorded %s %s %s at %s on %s in %s. Cash now %s." % (a.side, a.qty, a.symbol.upper(), _p(a.price),
@@ -920,7 +975,7 @@ def cmd_fill(a):
 
 
 def cmd_flatten(a):
-    cfg = read_json(a.config, "config", required=False) or {}
+    cfg = read_trading_config(a.config, lane=getattr(a, "lane", None))
     sym = a.symbol.strip().upper()
     now, today = _clock(a)
     source = "the broker, get_positions"
@@ -954,9 +1009,12 @@ def cmd_flatten(a):
     old = read_json(a.orders, "orders", required=False)
     replaced = len(old.get("orders", [])) if isinstance(old, dict) else 0
     doc = {"created_by": "india-broker", "created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "status": "proposed",
+           "rule_versions": rule_versions(today),
+           "executable": False,
            "paper": bool(cfg.get("paper", True)), "broker": "zerodha", "currency": "INR",
            "note": "Flatten ticket. Nothing is placed until india-risk passes it and you say yes in the chat.",
-           "source": "ticket.py flatten %s on %s" % (sym, today), "orders": [order]}
+           "source": "ticket.py flatten %s on %s" % (sym, today),
+           "orders": ensure_order_intent_ids([order], today)}
     write_json(a.orders, doc)
     print("Flatten %s: %s (flat by %s IST)." % (sym, plain(order), flat_by))
     print("Session: %s (CAS status from %s)." % (rules["label"], cas_from))
@@ -971,7 +1029,9 @@ def cmd_flatten(a):
     print("     limits or the entry window (only by Zerodha's %s MIS square-off for %s, which closes it anyway)."
           % (rules["square_off"], sym))
     print("  2. ticket.py show, then the user's yes for this one order.")
-    if product == "CNC":
+    if not live_lane_status(a.config, cfg, now_utc=now)[0]:
+        print("  3. Record the closing fill in the paper portfolio. Review any paper alert rules for the position.")
+    elif product == "CNC":
         print("  3. Delete the open GTT first (get_gtts, then delete_gtt_order, Needs approval), so it cannot")
         print("     sell the same shares again. Then place_order with the ticket.")
     else:
@@ -1010,10 +1070,11 @@ def main(argv=None):
         p.add_argument("--today", help="YYYY-MM-DD (default: today in IST)")
 
     def common(p):
-        p.add_argument("--orders", default="trader-in/orders.json")
-        p.add_argument("--config", default="trader-in/config.json")
-        p.add_argument("--risk", default="trader-in/state/risk.json")
-        p.add_argument("--state", default="trader-in/state/broker.json")
+        p.add_argument("--orders", default=work_path("orders.json"))
+        p.add_argument("--config", default=work_path("config.json"))
+        p.add_argument("--lane", choices=["paper", "live"], help="select config.paper.json or config.live.json")
+        p.add_argument("--risk", default=work_path("state/risk.json"))
+        p.add_argument("--state", default=work_path("state/broker.json"))
         clock(p)
 
     def kite_args(p):
@@ -1029,9 +1090,10 @@ def main(argv=None):
     common(p)
     p.add_argument("--index", type=int, required=True)
     p.add_argument("--reply", required=True, help="the user's reply, word for word")
+    p.add_argument("--why", help="one-line reason for this trade (REQ-EDGE-04)")
     kite_args(p)
     p.add_argument("--fill-price", help="paper only: the simulated fill price (default: limit or plan entry)")
-    p.add_argument("--portfolio", default="trader-in/portfolio.json")
+    p.add_argument("--portfolio", default=work_path("portfolio.json"))
     p = sub.add_parser("decline", help="record a no")
     common(p)
     p.add_argument("--index", type=int, required=True)
@@ -1044,7 +1106,7 @@ def main(argv=None):
     p.add_argument("--note")
     p.add_argument("--filled-qty")
     p.add_argument("--filled-price")
-    p.add_argument("--portfolio", default="trader-in/portfolio.json")
+    p.add_argument("--portfolio", default=work_path("portfolio.json"))
     p = sub.add_parser("exits", help="the exit-leg Kite calls for a filled entry")
     common(p)
     p.add_argument("--index", type=int, required=True)
@@ -1057,24 +1119,26 @@ def main(argv=None):
     p.add_argument("--price", required=True)
     p.add_argument("--date", help="YYYY-MM-DD (default: today in IST)")
     p.add_argument("--now")
-    p.add_argument("--portfolio", default="trader-in/portfolio.json")
-    p.add_argument("--config", default="trader-in/config.json")
-    p.add_argument("--state", default="trader-in/state/broker.json")
+    p.add_argument("--portfolio", default=work_path("portfolio.json"))
+    p.add_argument("--config", default=work_path("config.json"))
+    p.add_argument("--lane", choices=["paper", "live"], help="select config.paper.json or config.live.json")
+    p.add_argument("--state", default=work_path("state/broker.json"))
     p = sub.add_parser("flatten", help="a SELL ticket that closes a symbol's position by flat_by")
     p.add_argument("--symbol", required=True)
     p.add_argument("--qty", help="shares you hold, from get_positions (default: trader-in/portfolio.json)")
     p.add_argument("--product", choices=["MIS", "CNC"])
     p.add_argument("--exchange", choices=["NSE", "BSE"])
-    p.add_argument("--orders", default="trader-in/orders.json", help="where the ticket is written")
-    p.add_argument("--portfolio", default="trader-in/portfolio.json")
-    p.add_argument("--plan", default="trader-in/plan.json")
-    p.add_argument("--config", default="trader-in/config.json")
-    p.add_argument("--fo-list", default="trader-in/fo_list.txt",
+    p.add_argument("--orders", default=work_path("orders.json"), help="where the ticket is written")
+    p.add_argument("--portfolio", default=work_path("portfolio.json"))
+    p.add_argument("--plan", default=work_path("plan.json"))
+    p.add_argument("--config", default=work_path("config.json"))
+    p.add_argument("--lane", choices=["paper", "live"], help="select config.paper.json or config.live.json")
+    p.add_argument("--fo-list", default=work_path("fo_list.txt"),
                    help="NSE F&O symbols (CAS stocks): trader-in/fo_list.txt or fo_mktlots.csv")
     p.add_argument("--cas", choices=["yes", "no"], help="override: is this a closing-auction (F&O) stock?")
     clock(p)
     p = sub.add_parser("log", help="today's decisions")
-    p.add_argument("--state", default="trader-in/state/broker.json")
+    p.add_argument("--state", default=work_path("state/broker.json"))
     clock(p)
     p.add_argument("--all", action="store_true")
     a = ap.parse_args(argv)
@@ -1084,10 +1148,16 @@ def main(argv=None):
     try:
         return {"show": cmd_show, "approve": cmd_approve, "decline": cmd_decline, "result": cmd_result,
                 "exits": cmd_exits, "fill": cmd_fill, "flatten": cmd_flatten, "log": cmd_log}[a.cmd](a)
-    except TicketError as e:
+    except (TicketError, ValueError) as e:
         print("ticket.py: %s" % e, file=sys.stderr)
         return 1
 
 
 if __name__ == "__main__":
+    # The output carries the rupee sign: a Windows console (cp1252) cannot print it, so write UTF-8.
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
     sys.exit(main())

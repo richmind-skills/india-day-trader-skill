@@ -1,0 +1,36 @@
+{
+  "name": "04-circuit-freeze",
+  "synthetic": true,
+  "description": "Synthetic golden day: lower circuit freeze prevents exit and marks position stuck.",
+  "starting_cash": 50000.0,
+  "now": "2026-10-19 09:50",
+  "order": {
+    "tradingsymbol": "RELIANCE",
+    "exchange": "NSE",
+    "transaction_type": "BUY",
+    "quantity": 30,
+    "product": "MIS",
+    "order_type": "MARKET",
+    "decision_time": "2026-10-19T09:50:00+05:30",
+    "plan": {
+      "symbol": "RELIANCE",
+      "exchange": "NSE",
+      "entry": 1227.8,
+      "stop": 1215.3,
+      "target": 1240.3,
+      "setup": "orb",
+      "cas": true,
+      "flat_by": "auto"
+    }
+  },
+  "bars": [
+    {"time": "2026-10-19T09:50:00+05:30", "o": 1228.0, "h": 1230.0, "l": 1227.0, "c": 1229.0, "v": 100000},
+    {"time": "2026-10-19T09:55:00+05:30", "o": 1100.0, "h": 1100.0, "l": 1100.0, "c": 1100.0, "v": 0, "lower_circuit": 1100.0, "frozen": true}
+  ],
+  "expected": {
+    "open_positions": 1,
+    "stuck": true,
+    "closed_count": 0,
+    "entry_price": 1228.1
+  }
+}

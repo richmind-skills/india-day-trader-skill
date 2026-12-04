@@ -1,6 +1,6 @@
 # The Day Trader skill, India edition
 
-11 Claude skills for day trading Indian stocks on NSE and BSE: scan thousands of charts, track corporate announcements, time every entry and exit, and replay every outcome before you risk a rupee.
+15 Claude skills for day trading Indian stocks on NSE and BSE: scan thousands of charts, track corporate announcements, time every entry and exit, and replay every outcome before you risk a rupee.
 
 A port of [Jake Schincariol's day-trader-skill](https://github.com/Jakeschincariol/day-trader-skill)
 (MIT) to the Indian market: IST and NSE holidays, NSE tick sizes and circuit
@@ -15,10 +15,10 @@ own. Paper trading is the default.
 
 ## Install
 
-Copy the folders into your skills:
+Copy the skill folders and their shared Python package into the same directory:
 
 ```bash
-cp -r india-day-trader-skill/india-* ~/.claude/skills/
+cp -r india-day-trader-skill/india-* india-day-trader-skill/india_core ~/.claude/skills/
 ```
 
 Or project-local: copy them into your repo's `.claude/skills/`. Or as a plugin
@@ -67,9 +67,11 @@ Set every Kite order tool (`place_order`, `modify_order`,
 `cancel_order`, `place_gtt_order`...) to "Needs approval", never "Always
 allow".
 
-## The eleven
+## The fifteen
 
 | command | job | what it does |
+| --- | --- | --- |
+| `/india-autopilot` | Day Orchestrator | Drives the IST trading-day state machine (level A1 paper by default), preflight, reconciliation, worker checks, and kill switches. |
 | --- | --- | --- |
 | `/india-scanner` | Chart Scanner | Scans every NSE EQ stock (or NIFTY 50 / 500) for setups: opening-range breakouts, flags, oversold bounces, with circuit bands. |
 | `/india-news` | News Monitor | NSE corporate announcements (results, board meetings, ratings, deals, SEBI orders) and Indian headlines for every stock you watch. |
@@ -79,19 +81,24 @@ allow".
 | `/india-risk` | Risk Manager | Checks every order against your limits, circuits, trade-to-trade stocks, NSE hours and Zerodha's square-off (15:12 for closing-auction stocks, 15:25 for the rest). |
 | `/india-budget` | Budget Manager | Sizes every position to your budget and your max loss in rupees, charges included. |
 | `/india-broker` | Order Executor | Sends approved orders to Zerodha through the Kite MCP, paper by default, never without your yes. |
+| `/india-paper` | Paper Engine | Simulates fills, slippage, latency, ledger, portfolio, daily/weekly reports and journal locally (`executable: false`). |
+| `/india-profile` | Profile & Goals | Captures capital, drawdown, autonomy and bootstrap realism checks; never raises risk automatically. |
+| `/india-allocate` | Risk Allocator | Scores candidates with shrinkage confidence tiers and sizes within caps into `allocation.json`. |
 | `/india-alerts` | Price Alerts | Rings on the stop, the target, flat-by, the 09:15 bell and circuit levels. |
 | `/india-analyst` | Results Analyst | Reads quarterly results straight from the XBRL files filed with NSE and sums up what changed. |
 | `/india-insiders` | Insider Tracker | SEBI PIT trades by promoters and directors, and NSE bulk and block deals by big investors (Kacholia, Kedia, funds). |
 
 ## How to use it
 
-Everything lands in a `trader-in/` folder in your project, and each skill
-reads what the last one wrote:
+By default, each skill reads and writes to `trader-in/` in your current
+project. Set `TRADER_IN` to an absolute path to move all CLI defaults to a
+different local folder. Explicit file flags take precedence. Set
+`TRADER_ARCHIVE` separately for the dashboard archive:
 
 ```
-scanner -> news -> entry -> exit -> timemachine -> budget -> risk -> broker   (one trade)
-alerts: stop, target, flat by 15:00 or 15:10                                  (while it is open)
-news / analyst / insiders                                                      (on a schedule)
+scanner -> news -> entry -> exit -> timemachine -> budget -> risk -> broker / paper   (one trade)
+alerts / paper tick: stop, target, flat by 15:00 or 15:10                             (while it is open)
+news / analyst / insiders                                                             (on a schedule)
 ```
 
 An example on real data: RELIANCE, Monday October 19 2026. An example on Yahoo's free bars (Kite's numbers are in each skill's SKILL.md).
@@ -117,10 +124,9 @@ An example on real data: RELIANCE, Monday October 19 2026. An example on Yahoo's
    bracket orders.
 6. **`/india-risk`**: PASS. Max loss ₹413.82 of ₹500, reward:risk 1.0, 0 of 3
    trades today.
-7. **`/india-broker`** shows the ticket in plain words and the exact Kite
-   `place_order` JSON. You type yes for that exact order. On paper it records a
-   simulated fill; live, Claude calls Kite and Claude's own "Allow once / Deny"
-   card asks you once more.
+7. **`/india-broker`** shows the ticket in plain words. On paper, your yes
+   records a simulated fill. Live tickets include the exact Kite order
+   payload and Claude's "Allow once / Deny" card asks you once more.
 8. **`/india-alerts`** watches the stop, the target and 15:00. That day the
    12:00 bar fell to 1,214.10: the stop rang at the 12:05 check. A loss of
    about ₹414, exactly the planned one.
@@ -139,6 +145,9 @@ python3 india-timemachine/timemachine.py run --write                 # 10,000 re
 python3 india-budget/size.py --write                                 # -> trader-in/orders.json
 python3 india-risk/check.py                                          # PASS / BLOCK per order
 python3 india-broker/ticket.py show                                  # the tickets, READY or not
+python3 india-paper/paper.py submit --from-orders trader-in/orders.json  # record in paper ledger
+python3 india-paper/paper.py tick --ltp trader-in/kite/ltp.json          # process fills against tape
+python3 india-autopilot/autopilot.py status                              # inspect autopilot day state & heartbeat
 python3 india-alerts/alerts.py add --from-plan                       # stop, target, flat by
 python3 india-alerts/alerts.py check --price RELIANCE=1227.8         # a Kite get_ltp price, or Yahoo
 python3 india-analyst/results.py RELIANCE                            # quarters, growth, EPS
@@ -146,10 +155,11 @@ python3 india-insiders/insiders.py deals --investor kacholia         # bulk and 
 ```
 
 ```bash
-python3 -m unittest discover -s tests -v
+python3 tests/run_isolated.py
 ```
 
-The tests run offline, on fixtures cut from real data taken October 23 2026:
+The runner checks the suite with and without synthetic working data in a
+temporary copy of the repository. The tests run offline on fixtures cut from real data taken October 23 2026:
 RELIANCE's 5-minute bars for 60 sessions, the NIFTY 50 on October 19, NSE's
 holiday list, price bands, announcements, XBRL results, PIT filings and deals.
 
@@ -157,13 +167,17 @@ holiday list, price bands, announcements, XBRL results, PIT filings and deals.
 
 - **Hours**: pre-open order entry 09:00 to 09:10 (market orders only until
   09:05, since September 7 2026), continuous trading from 09:15.
-- **Closing auction (CAS)**: since August 3 2026, stocks with F&O contracts
+- **Closing auction (CAS)**: from August 3 through December 6, 2026, stocks with F&O contracts
   (about 213, from NSE's `fo_mktlots.csv`) stop continuous trading at 15:15 and
   close in an auction from 15:15 to 15:35; Zerodha squares off their MIS
   positions at 15:12. Every other stock trades to 15:30, square-off 15:25. The
   tools mark each stock, and when they cannot tell they use the stricter CAS
   times and say so. Defaults: no entries before 09:30 or after 14:45; flat by
-  "auto" = 15:00 for CAS stocks, 15:10 for the rest.
+  "auto" = 15:00 for CAS stocks in that period, 15:10 otherwise.
+  From December 7, 2026, all NSE cash equities trade continuously to 15:30
+  and Zerodha's equity MIS square-off is 15:25. CAS order entry starts at
+  15:31 and the auction ends by 15:40. See [NSE/CMTR/77355](https://nsearchives.nseindia.com/content/circulars/CMTR77355.pdf)
+  and [Zerodha's December 2 update](https://zerodha.com/z-connect/general/changes-to-closing-auction-session-cas).
 - **Holidays** come live from NSE, with the 2026 list built in. NSE has not
   published 2027 yet.
 - **Tick sizes** follow NSE's table (₹0.01 under ₹250, ₹0.05 to ₹1,000, ₹0.10 to
@@ -224,6 +238,9 @@ india-timemachine/ SKILL.md, timemachine.py
 india-risk/        SKILL.md, check.py
 india-budget/      SKILL.md, size.py, config.example.json
 india-broker/      SKILL.md, ticket.py, claude_desktop_config.example.json
+india-paper/       SKILL.md, paper.py, fillmodel.json
+india-profile/     SKILL.md, profile.py
+india-allocate/    SKILL.md, allocate.py
 india-alerts/      SKILL.md, alerts.py, alerts.example.json
 india-analyst/     SKILL.md, results.py, metrics.example.json
 india-insiders/    SKILL.md, insiders.py

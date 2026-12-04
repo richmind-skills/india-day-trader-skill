@@ -2,7 +2,7 @@
   "mcpServers": {
     "kite": {
       "command": "npx",
-      "args": ["mcp-remote", "https://mcp.kite.trade/mcp"]
+      "args": ["mcp-remote@0.1.37", "https://mcp.kite.trade/mcp"]
     }
   }
 }

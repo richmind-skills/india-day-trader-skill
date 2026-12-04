@@ -1,0 +1,22 @@
+{
+  "version": "2026-12-04",
+  "checked_on": "2026-12-04",
+  "models": [
+    {
+      "version": "fillmodel-2026-12-04",
+      "effective_from": "2025-01-01",
+      "source": "internal benchmark assumptions pending L1 live-fill calibration (REQ-PAPER-02)",
+      "checked_on": "2026-12-04",
+      "latency_seconds": 2,
+      "entry_slippage_ticks": 1,
+      "exit_slippage_ticks": 1,
+      "stop_first_on_ambiguous_bar": true,
+      "limit_must_trade_through": true,
+      "partial_fills_enabled": true,
+      "max_bar_volume_share": 0.1,
+      "circuit_freeze_blocks_fill": true,
+      "flat_by_exit_mode": "next_snapshot_with_slippage",
+      "allow_plan_price_fallback": false
+    }
+  ]
+}

@@ -1,0 +1,39 @@
+{
+  "name": "01-clean-target",
+  "synthetic": true,
+  "description": "Synthetic golden day: clean MARKET entry after decision time and LIMIT target trade-through exit.",
+  "starting_cash": 50000.0,
+  "now": "2026-10-19 09:50",
+  "order": {
+    "tradingsymbol": "RELIANCE",
+    "exchange": "NSE",
+    "transaction_type": "BUY",
+    "quantity": 30,
+    "product": "MIS",
+    "order_type": "MARKET",
+    "decision_time": "2026-10-19T09:50:00+05:30",
+    "plan": {
+      "symbol": "RELIANCE",
+      "exchange": "NSE",
+      "entry": 1227.8,
+      "stop": 1215.3,
+      "target": 1240.3,
+      "setup": "orb",
+      "cas": true,
+      "flat_by": "auto"
+    }
+  },
+  "bars": [
+    {"time": "2026-10-19T09:45:00+05:30", "o": 1220.0, "h": 1228.0, "l": 1219.0, "c": 1227.8, "v": 100000},
+    {"time": "2026-10-19T09:50:00+05:30", "o": 1228.0, "h": 1232.0, "l": 1226.0, "c": 1230.0, "v": 100000},
+    {"time": "2026-10-19T09:55:00+05:30", "o": 1231.0, "h": 1241.0, "l": 1230.5, "c": 1239.0, "v": 100000}
+  ],
+  "expected": {
+    "open_positions": 0,
+    "closed_count": 1,
+    "entry_price": 1228.1,
+    "exit_price": 1240.3,
+    "exit_reason": "target",
+    "gross_inr": 366.0
+  }
+}

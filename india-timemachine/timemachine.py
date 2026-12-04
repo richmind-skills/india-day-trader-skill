@@ -76,6 +76,7 @@ Times are IST (UTC+05:30, no daylight saving); --now "2026-10-19 09:55" pins the
 """
 
 import argparse
+from collections import Counter
 import datetime
 import gzip
 import json
@@ -89,6 +90,25 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+
+# The shared package is a sibling of the skill folders.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+from india_core.market import (  # noqa: E402
+    CAS_START,
+    IST,
+    charges,
+    format_rule_versions,
+    ist_to_utc,
+    round_to_tick,
+    rule_versions,
+    session_rules,
+    tick_size,
+    to_ist,
+)
+from india_core.data_sources import SourcePermissionError, check_source_permission  # noqa: E402
+from india_core.paths import work_path  # noqa: E402
+from india_core.calendar import NSE_HOLIDAYS_2026, read_holidays
+from india_core.fo import FO_LIST_URL as FO_URL, configured_cas, parse_fo_list, read_fo_list, write_fo_list
 
 UA = "Mozilla/5.0 (compatible; india-day-trader-skill/1.0; +https://github.com/)"
 PAUSE = 0.5          # seconds between requests: be polite to free endpoints
@@ -109,23 +129,15 @@ HIST_BINS = 24
 COIN_FLIP = 0.05     # verdict thresholds, see the docstring
 STRONG = 0.15
 MANY_NEITHER = 0.40
-IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
 EPOCH = datetime.datetime(1970, 1, 1)
 WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
 # NSE capital-market trading holidays 2026 (NSE holiday-master, read 2026-10-23). 2027 is not
 # published yet: india-alerts caches the live list in trader-in/holidays.json, read when present.
-NSE_HOLIDAYS_2026 = {
-    "2026-01-15", "2026-01-26", "2026-02-15", "2026-03-03", "2026-03-21", "2026-03-26", "2026-03-31",
-    "2026-04-03", "2026-04-14", "2026-05-01", "2026-05-28", "2026-06-26", "2026-08-15", "2026-09-14",
-    "2026-10-02", "2026-10-20", "2026-11-08", "2026-11-10", "2026-11-24", "2026-12-25",
-}
-HOLIDAY_CACHE = os.path.join("trader-in", "holidays.json")
+HOLIDAY_CACHE = work_path("holidays.json")
 # Closing Auction Session: from 2026-08-03 stocks with F&O contracts ("CAS stocks") trade continuously
 # only to 15:15, then go to a 15:15-15:35 auction. Zerodha squares MIS off at 15:12 for them, 15:25 for
 # the rest (support.zerodha.com, read 2026-10-23).
-CAS_START = datetime.date(2026, 8, 3)
-FO_URL = "https://nsearchives.nseindia.com/content/fo/fo_mktlots.csv"
-FO_CACHE = os.path.join("trader-in", "fo_list.txt")
+FO_CACHE = work_path("fo_list.txt")
 FO_MAX_AGE = 7       # days before the cached F&O list is fetched again
 BROWSER_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) "
               "Chrome/130 Safari/537.36")
@@ -137,46 +149,15 @@ class TMError(Exception):
 
 # ---------------------------------------------------------------- session rules (shared, see CAS_KITE_SPEC.md)
 
-def session_rules(cas, day):
-    """The day's session for a stock. cas: True / False / None (unknown -> the strict CAS rules)."""
-    if isinstance(day, str):
-        day = datetime.date.fromisoformat(day)
-    strict = cas is not False and day >= CAS_START
-    return {
-        "open": "09:15",
-        "close": "15:15" if strict else "15:30",        # end of continuous trading
-        "square_off": "15:12" if strict else "15:25",   # Zerodha MIS auto square-off
-        "flat_by_default": "15:00" if strict else "15:10",
-        "no_entries_after_default": "14:45",
-        "bars_5m": 72 if strict else 75,
-        "cas": cas, "label": "CAS stock (F&O): continuous trading ends 15:15, Zerodha squares off MIS at 15:12" if strict
-                 else "non-CAS stock: trades to 15:30, Zerodha squares off MIS at 15:25",
-    }
-
-
 def parse_fo_csv(text):
-    """NSE fo_mktlots.csv -> the set of stock symbols with F&O contracts (index rows skipped)."""
-    out = set()
-    for line in text.splitlines()[1:]:
-        cells = [c.strip() for c in line.split(",")]
-        if len(cells) < 2 or not cells[1] or cells[0].upper().startswith("NIFTY") or cells[1].upper() == "SYMBOL":
-            continue
-        out.add(cells[1].upper())
-    return out
+    return parse_fo_list(text, csv_format=True)
 
 
 def read_fo_cache(path):
-    """(symbols, fetched date) from trader-in/fo_list.txt, or (None, None)."""
     try:
-        with open(path, encoding="utf-8") as fh:
-            lines = [l.strip() for l in fh if l.strip()]
+        return read_fo_list(path)
     except OSError:
         return None, None
-    fetched = None
-    if lines and lines[0].startswith("#"):
-        m = re.search(r"(\d{4}-\d{2}-\d{2})", lines[0])
-        fetched = m.group(1) if m else None
-    return {l.upper() for l in lines if not l.startswith("#")}, fetched
 
 
 def fetch_fo_list(path, today):
@@ -190,11 +171,7 @@ def fetch_fo_list(path, today):
             continue
         if syms:
             try:
-                d = os.path.dirname(path)
-                if d:
-                    os.makedirs(d, exist_ok=True)
-                with open(path, "w", encoding="utf-8") as fh:
-                    fh.write("# fetched %s\n" % today + "\n".join(sorted(syms)) + "\n")
+                write_fo_list(path, syms, today)
             except OSError:
                 pass
             return syms
@@ -206,11 +183,9 @@ def cas_status(sym, flag=None, config=None, fo_path=FO_CACHE, today=None, online
     non_cas_symbols, then NSE's F&O list (cached 7 days). Unknown -> None (strict CAS rules)."""
     if flag in ("yes", "no"):
         return flag == "yes", "--cas %s" % flag
-    cfg = config or {}
-    if sym in {str(s).upper() for s in cfg.get("cas_symbols_extra") or []}:
-        return True, "config cas_symbols_extra"
-    if sym in {str(s).upper() for s in cfg.get("non_cas_symbols") or []}:
-        return False, "config non_cas_symbols"
+    value, key = configured_cas(sym, config, prefer_included=True)
+    if key:
+        return value, "config " + key
     today = today or datetime.date.today()
     syms, fetched = read_fo_cache(fo_path)
     stale = not fetched or (today - datetime.date.fromisoformat(fetched)).days > FO_MAX_AGE
@@ -233,15 +208,6 @@ def read_config(path):
 
 
 # ---------------------------------------------------------------- time (IST is a fixed UTC+05:30)
-
-def to_ist(utc):
-    """Naive UTC -> naive IST wall-clock."""
-    return utc.replace(tzinfo=None) + datetime.timedelta(hours=5, minutes=30)
-
-
-def ist_to_utc(local):
-    return local.replace(tzinfo=None) - datetime.timedelta(hours=5, minutes=30)
-
 
 def parse_now(text):
     """ISO time -> naive UTC. A time without an offset is taken as IST."""
@@ -283,71 +249,10 @@ def clock(minutes):
 
 
 def holidays():
-    """NSE trading holidays: the cached live list (trader-in/holidays.json) plus the 2026 fallback."""
-    days = set(NSE_HOLIDAYS_2026)
-    try:
-        with open(HOLIDAY_CACHE, encoding="utf-8") as fh:
-            doc = json.load(fh)
-        rows = doc.get("CM", doc.get("holidays", [])) if isinstance(doc, dict) else doc
-        for r in rows or []:
-            v = r.get("date") or r.get("tradingDate") if isinstance(r, dict) else r
-            try:
-                days.add(datetime.date.fromisoformat(str(v)).isoformat())
-            except ValueError:
-                try:
-                    days.add(datetime.datetime.strptime(str(v), "%d-%b-%Y").date().isoformat())
-                except ValueError:
-                    pass
-    except (OSError, ValueError, AttributeError):
-        pass
-    return days
+    return set(NSE_HOLIDAYS_2026) | set(read_holidays(HOLIDAY_CACHE))
 
 
 # ---------------------------------------------------------------- ticks and charges (shared, see PORTING.md)
-
-def tick_size(price):
-    """NSE tick size by price band (from Apr 15 2025; NSE reviews it monthly)."""
-    if price < 250:
-        return 0.01
-    if price < 1000:
-        return 0.05
-    if price < 5000:
-        return 0.10
-    if price < 10000:
-        return 0.50
-    if price < 20000:
-        return 1.00
-    return 5.00
-
-
-def round_to_tick(price, mode="nearest"):
-    """Round to the stock's tick: 'down', 'up' or 'nearest'. Works in paise so 1215.35 stays exact."""
-    t = int(round(tick_size(price) * 100))
-    p = round(price * 100, 4)
-    n = p / t
-    k = math.floor(n + 1e-9) if mode == "down" else math.ceil(n - 1e-9) if mode == "up" else math.floor(n + 0.5)
-    return round(k * t / 100.0, 2)
-
-
-def charges(buy_value, sell_value, product="MIS", exchange="NSE"):
-    """Indian equity round-trip charges in rupees, Zerodha's list as of 2026-10: check your broker's
-    charge list. Brokerage: intraday min(20, 0.03 %) per executed order, delivery 0. STT: intraday
-    0.025 % on the sell, delivery 0.1 % on both. Exchange: NSE 0.00297 %, BSE 0.00375 % of turnover.
-    SEBI: Rs 10 a crore. Stamp duty on the buy: intraday 0.003 %, delivery 0.015 %. GST 18 % on
-    brokerage + exchange + SEBI."""
-    intraday = str(product).upper() != "CNC"
-    turnover = buy_value + sell_value
-    brokerage = sum(min(20.0, 0.0003 * v) for v in (buy_value, sell_value) if v > 0) if intraday else 0.0
-    stt = 0.00025 * sell_value if intraday else 0.001 * turnover
-    exch = (0.0000375 if str(exchange).upper() == "BSE" else 0.0000297) * turnover
-    sebi = 0.000001 * turnover
-    stamp = (0.00003 if intraday else 0.00015) * buy_value
-    gst = 0.18 * (brokerage + exch + sebi)
-    parts = {"brokerage": brokerage, "stt": stt, "exchange": exch, "sebi": sebi, "stamp": stamp, "gst": gst}
-    out = {k: round(v, 2) for k, v in parts.items()}
-    out["total"] = round(sum(parts.values()), 2)
-    return out
-
 
 def inr(x):
     """Rs amount with Indian digit grouping: 123456.78 -> '₹1,23,456.78'."""
@@ -577,7 +482,7 @@ def split_sessions(bars):
 def full_sessions(days, before, cas=None):
     """Full sessions strictly before the plan's date, oldest first, judged by THAT day's
     session_rules: 75 bars (09:15 to 15:30), or 72 bars (09:15 to 15:15) for a CAS stock
-    from 2026-08-03 on. On a CAS day the 15:15 to 15:30 bars are the closing auction, not
+    between 2026-08-03 and 2026-12-06. In that period the 15:15 to 15:30 bars are the closing auction, not
     continuous trading: they are cut off and counted as auction bars, never filled.
     Within the session a real gap of at most MAX_FILL bars (and never the 09:15 bar) is
     filled flat at the previous close (open = high = low = close, volume 0) and counted;
@@ -626,65 +531,82 @@ def pct(a, q):
     return a[min(len(a) - 1, int(q * len(a)))]
 
 
-def net_R(R, entry, exit_price, risk, qty, product, exchange):
+def net_R(R, entry, exit_price, risk, qty, product, exchange, *, day=None):
     """R after the round-trip charges for qty shares bought at entry and sold at exit_price."""
-    return R - charges(entry * qty, exit_price * qty, product, exchange)["total"] / (risk * qty)
+    return R - charges(entry * qty, exit_price * qty, product, exchange, day=day)["total"] / (risk * qty)
 
 
 def simulate(pool, entry, stop, target, k, last, replays=10000, seed=19, window=2,
-             qty=1, product="MIS", exchange="NSE", nbars=SESSION_BARS):
-    """Monte Carlo replays of bars k+1..last for a buy. Same draws and order as the original.
-    nbars = the plan day's session length (72 for a CAS day): slots are kept in 1..nbars-1."""
+             qty=1, product="MIS", exchange="NSE", nbars=SESSION_BARS, *, day=None,
+             entry_slip_ticks=0, exit_slip_ticks=0, gap_aware=False, entry_latency_bars=0):
+    """Monte Carlo replays of bars k+1..last for a buy.
+    When entry_slip_ticks=0, exit_slip_ticks=0, gap_aware=False, entry_latency_bars=0:
+    reproduces the original zero-slip draws and order.
+    """
     risk = entry - stop
-    r_target = round((target - entry) / risk, 4)
+    tk = tick_size(entry, day=day)
+    eff_entry = round_to_tick(entry + entry_slip_ticks * tk, "up", day=day) if entry_slip_ticks else entry
+    stop_tk = tick_size(stop, day=day)
+    r_target = round((target - eff_entry) / risk, 4)
+    start_bar = min(last, k + max(0, int(entry_latency_bars)))
 
     def slot(rng, i):
         return i if window == 0 else min(nbars - 1, max(1, i + rng.randint(-window, window)))
 
     rng = random.Random(seed)
     choice = rng.choice
-    outcomes, closes, paths = [], [], []
+    outcomes, closes, exit_prices, paths = [], [], [], []
     for n in range(replays):
         p = entry
         outcome = None
+        exit_px = None
         keep = n < SAMPLE_PATHS
         path = [entry]
-        for i in range(k + 1, last + 1):
+        for i in range(start_bar + 1, last + 1):
             o, h, l, c = choice(pool[slot(rng, i)])
-            hi, lo, cl = p * h, p * l, p * c
+            op, hi, lo, cl = p * o, p * h, p * l, p * c
             if outcome is None:
-                if lo <= stop:
+                if gap_aware and op < stop:
+                    outcome = "stop"
+                    exit_px = round_to_tick(op - exit_slip_ticks * stop_tk, "down", day=day)
+                elif lo <= stop:
                     outcome = "stop"        # both inside one bar: count the loss (conservative)
+                    exit_px = round_to_tick(stop - exit_slip_ticks * stop_tk, "down", day=day) if exit_slip_ticks else stop
                 elif hi >= target:
                     outcome = "target"
+                    exit_px = target
             p = cl
             if keep:
                 path.append(round(p, 2))
         outcomes.append(outcome or "close")
         closes.append(p)
+        exit_prices.append(exit_px if exit_px is not None else p)
         if keep:
             paths.append(path)
     cnt = {x: outcomes.count(x) for x in ("target", "stop", "close")}
-    green = sum(1 for o, p in zip(outcomes, closes) if o == "target" or (o == "close" and p > entry))
-    Rs = [r_target if o == "target" else -1.0 if o == "stop" else (p - entry) / risk
-          for o, p in zip(outcomes, closes)]
-    exits = [target if o == "target" else stop if o == "stop" else p for o, p in zip(outcomes, closes)]
-    Rn = [net_R(R, entry, x, risk, qty, product, exchange) for R, x in zip(Rs, exits)]
+    green = sum(1 for o, p in zip(outcomes, closes) if o == "target" or (o == "close" and p > eff_entry))
+    Rs = [
+        (x - eff_entry) / risk if (entry_slip_ticks or exit_slip_ticks or gap_aware) else (
+            r_target if o == "target" else -1.0 if o == "stop" else (p - entry) / risk
+        )
+        for o, p, x in zip(outcomes, closes, exit_prices)
+    ]
+    Rn = [net_R(R, eff_entry, x, risk, qty, product, exchange, day=day) for R, x in zip(Rs, exit_prices)]
     srt = sorted(closes)
     # percentile bands per bar for the fan chart: a second run of 2,000 paths, same seed
     rng = random.Random(seed)
     choice = rng.choice
     allp = []
     for n in range(BAND_PATHS):
-        p = entry
-        path = [entry]
-        for i in range(k + 1, last + 1):
+        p = eff_entry
+        path = [eff_entry]
+        for i in range(start_bar + 1, last + 1):
             o, h, l, c = choice(pool[slot(rng, i)])
             p = p * c
             path.append(p)
         allp.append(path)
     bands = []
-    for j in range(last - k + 1):
+    for j in range(last - start_bar + 1):
         col = sorted(pp[j] for pp in allp)
         bands.append([round(pct(col, q), 2) for q in BAND_Q])
     lo_, hi_ = pct(srt, 0.01), pct(srt, 0.99)
@@ -695,7 +617,7 @@ def simulate(pool, entry, stop, target, k, last, replays=10000, seed=19, window=
         if 0 <= b < HIST_BINS:
             bins[b] += 1
     return {
-        "replays": replays, "seed": seed, "window": window, "bars_left": last - k,
+        "replays": replays, "seed": seed, "window": window, "bars_left": last - start_bar,
         "p_target": round(cnt["target"] / replays, 4), "p_stop": round(cnt["stop"] / replays, 4),
         "p_neither": round(cnt["close"] / replays, 4), "p_green": round(green / replays, 4),
         "median_close": round(pct(srt, 0.5), 2), "p5_close": round(pct(srt, 0.05), 2),
@@ -714,50 +636,82 @@ def opening_range(D, n):
     return max(b["h"] for b in rows), min(b["l"] for b in rows)
 
 
-def rule_stop(rule, oh, ol, entry):
+def rule_stop(rule, oh, ol, entry, *, day=None):
     """A buy's stop, rounded DOWN to the tick (away from the entry)."""
     r = rule["stop_rule"]
     if r == "or_mid":
-        return round_to_tick((oh + ol) / 2, "down")
+        return round_to_tick((oh + ol) / 2, "down", day=day)
     if r == "or_low":
-        return round_to_tick(ol, "down")
-    return round_to_tick(entry * (1 - rule["stop_pct"] / 100.0), "down")
+        return round_to_tick(ol, "down", day=day)
+    return round_to_tick(entry * (1 - rule["stop_pct"] / 100.0), "down", day=day)
 
 
-def history_replay(sessions, rule, last, qty_rule, product="MIS", exchange="NSE"):
+def history_replay(sessions, rule, last, qty_rule, product="MIS", exchange="NSE", *,
+                   entry_slip_ticks=0, exit_slip_ticks=0, gap_aware=False, entry_latency_bars=0,
+                   no_entries_before=None, no_entries_after=None, min_volume_ratio=None):
     """The plan's rule on every past full session: entry = the first bar after the
-    opening range to close above it (up to the --until bar), then stop first, then
-    target, bar by bar, else the close at --until. qty_rule(entry, risk) -> shares,
-    for the net R."""
+    opening range to close above it (inside the live entry window and volume rule),
+    then stop first (gap-aware), then target, bar by bar, else the close at --until."""
     n = rule["or_minutes"] // 5
     trades = []
     for d, D in sessions:
         oh, ol = opening_range(D, n)
+        avg_or_vol = statistics.mean(b.get("v", 0) for b in D[:n]) if n > 0 else 0.0
         L = min(last, len(D) - 1)      # a CAS day's session ends at 15:15
-        kk = next((i for i in range(n, L + 1) if D[i]["c"] > oh), None)
+        kk = None
+        for i in range(n, L + 1):
+            if D[i]["c"] <= oh:
+                continue
+            entry_clock = clock(OPEN_MIN + 5 * (i + 1))
+            if no_entries_before and entry_clock < no_entries_before:
+                continue
+            if no_entries_after and entry_clock > no_entries_after:
+                continue
+            if min_volume_ratio is not None and avg_or_vol > 0 and D[i].get("v", 0) < min_volume_ratio * avg_or_vol:
+                continue
+            kk = i
+            break
         if kk is None:
             continue
-        e = round_to_tick(D[kk]["c"])
-        s = rule_stop(rule, oh, ol, e)
-        risk = e - s
+        fill_bar = kk + max(0, int(entry_latency_bars))
+        if fill_bar > L:
+            continue
+        raw_entry = D[kk]["c"] if entry_latency_bars == 0 else D[fill_bar]["o"]
+        e_plan = round_to_tick(raw_entry, day=d)
+        tk_e = tick_size(e_plan, day=d)
+        e = round_to_tick(e_plan + entry_slip_ticks * tk_e, "up", day=d) if entry_slip_ticks else e_plan
+        s = rule_stop(rule, oh, ol, e_plan, day=d)
+        risk = e_plan - s
         if risk <= 0:
             continue
-        t = round_to_tick(e + rule["target_r"] * risk, "down")
+        t = round_to_tick(e_plan + rule["target_r"] * risk, "down", day=d)
+        tk_s = tick_size(s, day=d)
         oc = None
-        for b in D[kk + 1:L + 1]:
+        x = None
+        for b in D[fill_bar + 1:L + 1]:
+            if gap_aware and b["o"] < s:
+                oc = "stop"
+                x = round_to_tick(b["o"] - exit_slip_ticks * tk_s, "down", day=d)
+                break
             if b["l"] <= s:
                 oc = "stop"
+                x = round_to_tick(s - exit_slip_ticks * tk_s, "down", day=d) if exit_slip_ticks else s
                 break
             if b["h"] >= t:
                 oc = "target"
+                x = t
                 break
         cl = D[L]["c"]
-        R = (t - e) / risk if oc == "target" else -1.0 if oc == "stop" else (cl - e) / risk
-        x = t if oc == "target" else s if oc == "stop" else cl
+        if x is None:
+            x = cl
+        R = (x - e) / risk if (entry_slip_ticks or exit_slip_ticks or gap_aware) else (
+            (t - e) / risk if oc == "target" else -1.0 if oc == "stop" else (cl - e) / risk
+        )
         q = qty_rule(e, risk)
-        trades.append({"date": d, "time": clock(OPEN_MIN + 5 * (kk + 1)), "entry": e, "stop": s, "target": t,
-                       "outcome": oc or "close", "R": round(R, 2), "qty": q,
-                       "R_net": round(net_R(R, e, x, risk, q, product, exchange), 2)})
+        trades.append({"date": d, "time": clock(OPEN_MIN + 5 * (fill_bar + 1)), "entry": e, "stop": s, "target": t,
+                       "exit_price": x, "outcome": oc or "close", "R": round(R, 2), "qty": q,
+                       "R_net": round(net_R(R, e, x, risk, q, product, exchange, day=d), 2),
+                       "rule_versions": rule_versions(d)})
     return {
         "sessions": len(sessions), "triggered": len(trades),
         "target": sum(1 for x in trades if x["outcome"] == "target"),
@@ -885,7 +839,7 @@ def normalize_plan(raw, src="flags"):
         "target_r": round((target - entry) / risk, 2),
         "opening_range": dict(orng, minutes=or_min) if isinstance(orng, dict) else {"minutes": or_min},
         "stop_rule": str(raw.get("stop_rule") or "auto"), "interval": "5m",
-        "tick": raw.get("tick") if raw.get("tick") is not None else tick_size(entry),
+        "tick": raw.get("tick") if raw.get("tick") is not None else tick_size(entry, day=date),
         "product": product, "flat_by": raw.get("flat_by"), "qty": qty, "from": src,
     }
     return out
@@ -902,14 +856,14 @@ def resolve_rule(plan, entry_day):
     rule = {"setup": "orb", "or_minutes": plan["opening_range"]["minutes"], "stop_rule": plan["stop_rule"],
             "target_r": plan["target_r"],
             "stop_pct": round(100.0 * plan["risk_per_share"] / plan["entry"], 4)}
-    half = tick_size(plan["stop"]) / 2
+    half = tick_size(plan["stop"], day=plan["date"]) / 2
     if rule["stop_rule"] == "auto":
         rule["stop_rule"] = "pct"
         if all(i in entry_day for i in range(n)):
             oh, ol = opening_range(entry_day, n)
-            if abs(round_to_tick((oh + ol) / 2, "down") - plan["stop"]) < half:
+            if abs(round_to_tick((oh + ol) / 2, "down", day=plan["date"]) - plan["stop"]) < half:
                 rule["stop_rule"] = "or_mid"
-            elif abs(round_to_tick(ol, "down") - plan["stop"]) < half:
+            elif abs(round_to_tick(ol, "down", day=plan["date"]) - plan["stop"]) < half:
                 rule["stop_rule"] = "or_low"
     elif rule["stop_rule"] not in ("or_mid", "or_low"):
         rule["stop_rule"] = "pct"
@@ -991,7 +945,10 @@ def verdict_notes(mc):
 
 
 def time_machine(text, plan, now_utc, replays=10000, seed=19, window=2, until=None, source="yahoo",
-                 qty=None, risk_inr=None, cas=None, cas_how=None, broker_bars=None):
+                 qty=None, risk_inr=None, cas=None, cas_how=None, broker_bars=None, *,
+                 entry_slip_ticks=1, exit_slip_ticks=1, entry_latency_bars=0, gap_aware=True,
+                 no_entries_before="09:30", no_entries_after="14:45", min_volume_ratio=None,
+                 zero_slip=False):
     """Chart JSON text + a normalized plan -> the timemachine.json document.
     cas: True / False / None (unknown: the stricter CAS rules). broker_bars: bars from
     read_broker_bars that replace the plan day's Yahoo bars; the history stays on Yahoo."""
@@ -1073,7 +1030,7 @@ def time_machine(text, plan, now_utc, replays=10000, seed=19, window=2, until=No
         raise TMError("the entry is not in the data: no complete %s bar (closing %s) on %s for %s (%s)"
                       % (clock(OPEN_MIN + 5 * k), plan["entry_time"], plan["date"], ysym, reason))
     eb = entry_day[k]
-    tk = tick_size(plan["entry"])
+    tk = tick_size(plan["entry"], day=plan["date"])
     if not eb["l"] - tk <= plan["entry"] <= eb["h"] + tk:
         warn.append("the plan's entry %.2f is outside that bar's range %.2f to %.2f (%s)"
                     % (plan["entry"], eb["l"], eb["h"], today_src))
@@ -1081,16 +1038,21 @@ def time_machine(text, plan, now_utc, replays=10000, seed=19, window=2, until=No
     if len(sessions) < MIN_SESSIONS:
         raise TMError("only %d full session(s) of %s before %s in the data; the time machine needs at least %d"
                       % (len(sessions), sym, plan["date"], MIN_SESSIONS))
+    if zero_slip:
+        entry_slip_ticks, exit_slip_ticks, entry_latency_bars, gap_aware = 0, 0, 0, False
+        no_entries_before, no_entries_after, min_volume_ratio = None, None, None
     shares, how = resolve_qty(plan, qty, risk_inr)
-    flat = charges(plan["entry"] * shares, plan["entry"] * shares, plan["product"], exchange)
+    flat = charges(plan["entry"] * shares, plan["entry"] * shares, plan["product"], exchange, day=plan["date"])
     pool = build_pool(sessions)
     mc = simulate(pool, plan["entry"], plan["stop"], plan["target"], k, last, replays, seed, window,
-                  shares, plan["product"], exchange, nbars)
+                  shares, plan["product"], exchange, nbars, day=plan["date"],
+                  entry_slip_ticks=entry_slip_ticks, exit_slip_ticks=exit_slip_ticks,
+                  gap_aware=gap_aware, entry_latency_bars=entry_latency_bars)
     mc = dict(mc, until=clock(until_min), until_from=until_from, pool_sessions=len(sessions), pool_from=sessions[0][0],
               pool_to=sessions[-1][0], qty=shares, qty_from=how, product=plan["product"],
               charges_round_trip=flat["total"], charges_parts=flat,
               charges_R=round(flat["total"] / (plan["risk_per_share"] * shares), 3),
-              band_times=[clock(OPEN_MIN + 5 * (j + 1)) for j in range(k, last + 1)])
+              band_times=[clock(OPEN_MIN + 5 * (j + 1)) for j in range(k + max(0, int(entry_latency_bars)), last + 1)])
     rule = resolve_rule(plan, entry_day)
     plan_out = {kk: v for kk, v in plan.items() if v is not None}
     if rule:
@@ -1101,7 +1063,13 @@ def time_machine(text, plan, now_utc, replays=10000, seed=19, window=2, until=No
         else:
             budget = DEFAULT_RISK_INR if risk_inr is None else risk_inr
             qrule = lambda e, r: max(1, int(math.floor(budget / r + 1e-9)))
-        history = history_replay(sessions, rule, last, qrule, plan["product"], exchange)
+        history = history_replay(
+            sessions, rule, last, qrule, plan["product"], exchange,
+            entry_slip_ticks=entry_slip_ticks, exit_slip_ticks=exit_slip_ticks,
+            gap_aware=gap_aware, entry_latency_bars=entry_latency_bars,
+            no_entries_before=no_entries_before, no_entries_after=no_entries_after,
+            min_volume_ratio=min_volume_ratio,
+        )
     else:
         history = {"sessions": len(sessions), "triggered": 0, "rule": None, "trades": [],
                    "note": "skipped: the history replay knows the opening-range breakout (orb) only, "
@@ -1110,13 +1078,22 @@ def time_machine(text, plan, now_utc, replays=10000, seed=19, window=2, until=No
     return {
         "created_by": "india-timemachine",
         "created_at": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "rule_versions": rule_versions(plan["date"]),
         "source": source,
         "data": {"symbol": msym or ysym, "interval": "5m", "range": "60d",
                  "last_bar": "%s %s IST" % (last_bar["date"], last_bar["start"]),
                  "dropped": dropped, "short_sessions_left_out": short,
                  "filled_bars": sum(filled.values()), "filled_sessions": len(filled),
                  "auction_bars": sum(auction.values()), "auction_sessions": len(auction),
+                 "session_versions": dict(Counter(session_rules(cas, day)["session_version"]
+                                                  for day, _ in sessions)),
                  "history_source": "Yahoo, free, can lag", "plan_day_source": today_src},
+        "execution_model": {
+            "entry_slip_ticks": entry_slip_ticks, "exit_slip_ticks": exit_slip_ticks,
+            "entry_latency_bars": entry_latency_bars, "gap_aware": gap_aware,
+            "no_entries_before": no_entries_before, "no_entries_after": no_entries_after,
+            "min_volume_ratio": min_volume_ratio,
+        },
         "session": dict(rules, cas_from=cas_how),
         "plan": plan_out,
         "mc": mc,
@@ -1124,9 +1101,9 @@ def time_machine(text, plan, now_utc, replays=10000, seed=19, window=2, until=No
         "verdict": verdict(mc),
         "verdict_notes": verdict_notes(mc),
         "warnings": warn,
-        "note": ("A simulation built from %s's own last %d full sessions. It is not a prediction: results, "
-                 "news and circuit limits can do things those sessions never did. Same seed, same numbers."
-                 % (sym, len(sessions))),
+        "note": ("Scenario, not a prediction: built from %s's own last %d full sessions (%d triggered). "
+                 "Results, news and circuit limits can do things those sessions never did. Same seed, same numbers."
+                 % (sym, len(sessions), history.get("triggered", 0))),
     }
 
 
@@ -1192,13 +1169,19 @@ def report(doc):
                      % (len(doc["data"]["short_sessions_left_out"]),
                         ", ".join(x["date"] for x in doc["data"]["short_sessions_left_out"])))
     if doc["data"].get("auction_sessions"):
-        lines.append("Closing auction: on %d session(s) from 2026-08-03 the 15:15 to 15:30 bars are the auction, "
+        lines.append("Closing auction: on %d session(s) in the 2026-08-03 to 2026-12-06 rules period, the 15:15 to 15:30 bars are the auction, "
                      "not trading; they are left out, not filled." % doc["data"]["auction_sessions"])
+    if doc["data"].get("session_versions"):
+        lines.append("Historical session rules: " + ", ".join(
+            "%s: %d sessions" % (version, count)
+            for version, count in sorted(doc["data"]["session_versions"].items())))
     if doc["data"].get("filled_bars"):
         lines.append("Real gaps: filled %d empty 5-min bar(s) in %d session(s) flat at the previous close."
                      % (doc["data"]["filled_bars"], doc["data"]["filled_sessions"]))
-    lines.append("Charges are Zerodha's list as of 2026-10 (brokerage, STT, exchange, SEBI, stamp duty, GST): "
-                 "check your broker's.")
+    if doc.get("rule_versions"):
+        lines.append("Rule versions for the simulation: " + format_rule_versions(doc["rule_versions"]))
+    else:
+        lines.append("This saved report predates rule version tracking.")
     lines.append(doc["note"] + " Repeat this run with --seed %d." % m["seed"])
     return lines
 
@@ -1260,6 +1243,12 @@ def _write(path, doc):
 def compute(a):
     now = parse_now(a.now)
     plan = load_plan(a, now)
+    if getattr(a, "evaluation", False):
+        src_id = "offline_fixture" if a.offline else "yahoo_chart"
+        try:
+            check_source_permission(src_id, mode="evaluation", registry_path=getattr(a, "source_registry", None))
+        except SourcePermissionError as exc:
+            raise TMError(str(exc)) from exc
     if a.offline:
         text, source = read_offline(a.offline, plan["symbol"]), "offline"
     else:
@@ -1267,8 +1256,15 @@ def compute(a):
     cas, how = cas_status(plan["symbol"], a.cas, read_config(a.config), today=to_ist(now).date(),
                           online=not a.offline)
     broker = read_broker_bars(a.broker_bars, now) if a.broker_bars else None
-    return time_machine(text, plan, now, a.replays, a.seed, a.window, a.until, source, a.qty, a.risk_inr,
-                        cas, how, broker)
+    return time_machine(
+        text, plan, now, a.replays, a.seed, a.window, a.until, source, a.qty, a.risk_inr,
+        cas, how, broker,
+        entry_slip_ticks=a.entry_slip, exit_slip_ticks=a.exit_slip,
+        entry_latency_bars=a.entry_latency, min_volume_ratio=a.min_volume_ratio,
+        no_entries_before=None if a.zero_slip else a.no_entries_before,
+        no_entries_after=None if a.zero_slip else a.no_entries_after,
+        zero_slip=a.zero_slip,
+    )
 
 
 def cmd_run(a):
@@ -1308,7 +1304,7 @@ def main(argv=None):
     sub = ap.add_subparsers(dest="cmd")
 
     def common(p):
-        p.add_argument("--plan", default=os.path.join("trader-in", "plan.json"), help="the plan from india-exit")
+        p.add_argument("--plan", default=work_path("plan.json"), help="the plan from india-exit")
         p.add_argument("--symbol", help="or give the plan as flags: NSE symbol (RELIANCE, M&M, RELIANCE.BO)")
         p.add_argument("--exchange", choices=["NSE", "BSE"], help="default NSE (or from the symbol)")
         p.add_argument("--date", help="the plan's day, YYYY-MM-DD (default today, IST)")
@@ -1324,7 +1320,7 @@ def main(argv=None):
         p.add_argument("--qty", type=int, help="shares, for the charges (default: Rs 500 of risk at the stop)")
         p.add_argument("--risk-inr", type=float, help="rupees of risk at the stop; qty = risk / risk a share")
         p.add_argument("--cas", choices=["yes", "no"], help="override the NSE F&O list: is this a CAS stock?")
-        p.add_argument("--config", default=os.path.join("trader-in", "config.json"),
+        p.add_argument("--config", default=work_path("config.json"),
                        help="for cas_symbols_extra / non_cas_symbols")
         p.add_argument("--broker-bars", action="append", metavar="FILE",
                        help="a broker's historical-data JSON, e.g. Kite's get_historical_data (5minute), for the plan day only; repeatable")
@@ -1334,15 +1330,24 @@ def main(argv=None):
         p.add_argument("--until", help="end each replay at this IST time (default the plan's flat_by, else 15:00 CAS / 15:10)")
         p.add_argument("--offline", metavar="FILE", help="a saved Yahoo chart JSON (.json or .json.gz), no network")
         p.add_argument("--now", help='pretend it is this time ("2026-10-19 09:55" IST, or ISO with Z)')
+        p.add_argument("--entry-slip", type=int, default=1, help="entry slippage in ticks (default 1)")
+        p.add_argument("--exit-slip", type=int, default=1, help="exit slippage in ticks (default 1)")
+        p.add_argument("--entry-latency", type=int, default=0, help="entry latency in 5m bars (default 0)")
+        p.add_argument("--min-volume-ratio", type=float, help="min breakout volume vs opening-range avg")
+        p.add_argument("--no-entries-before", default="09:30", help="earliest history entry HH:MM IST")
+        p.add_argument("--no-entries-after", default="14:45", help="latest history entry HH:MM IST")
+        p.add_argument("--zero-slip", action="store_true", help="reproduce legacy zero-slip, non-gap replay")
+        p.add_argument("--evaluation", action="store_true", help="enforce data-source permission gate for evaluation runs")
+        p.add_argument("--source-registry", metavar="FILE", help="override data_sources.json permission registry")
 
     p = sub.add_parser("run", help="replay the plan: 10,000 simulated sessions plus the history")
     common(p)
     p.add_argument("--json", action="store_true")
-    p.add_argument("--write", nargs="?", const=os.path.join("trader-in", "timemachine.json"), metavar="PATH",
+    p.add_argument("--write", nargs="?", const=work_path("timemachine.json"), metavar="PATH",
                    help="save the result (default trader-in/timemachine.json)")
     p = sub.add_parser("chart", help="ASCII fan chart of the replays")
     common(p)
-    p.add_argument("--from", dest="from_file", nargs="?", const=os.path.join("trader-in", "timemachine.json"),
+    p.add_argument("--from", dest="from_file", nargs="?", const=work_path("timemachine.json"),
                    metavar="PATH", help="draw a saved result instead of running again")
     a = ap.parse_args(argv)
     if not a.cmd:
@@ -1356,4 +1361,10 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    # The output carries the rupee sign: a Windows console (cp1252) cannot print it, so write UTF-8.
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
     sys.exit(main())

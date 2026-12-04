@@ -51,6 +51,7 @@ def plan(**kw):
 
 
 def machine(p=None, text=TEXT, now=NOW_UTC, **kw):
+    kw.setdefault("zero_slip", True)
     return tm.time_machine(text, p or plan(), now, **kw)
 
 
@@ -173,9 +174,11 @@ class Example(unittest.TestCase):
                      "fired 27 times: 14 target, 10 stop, 3 neither. Average R +0.119 gross, -0.080 net of charges",
                      "Leans toward the target: target first 19.2 % vs stop first 13.9 %.\n67.0 % of the replays "
                      "hit neither by 15:00",
-                     "Closing auction: on 53 session(s) from 2026-08-03 the 15:15 to 15:30 bars are the auction",
+                     "Closing auction: on 53 session(s) in the 2026-08-03 to 2026-12-06 rules period",
+                     "Historical session rules: cas-2026-08-03: 53 sessions, pre-cas: 3 sessions",
                      "Real gaps: filled 2 empty 5-min bar(s) in 1 session(s)",
-                     "check your broker's", "not a prediction", "--seed 19"):
+                     "Rule versions for the simulation: cas-2026-08-03, pre-open-2026-09-07, "
+                     "nse-cm-tick-2025-04-15, zerodha-cash-legacy", "not a prediction", "--seed 19"):
             self.assertIn(line, text)
         for word in ("profit", "P&L", "guarantee", "real time", "tick by tick", "$"):
             self.assertNotIn(word, text)
@@ -584,7 +587,7 @@ class Cli(unittest.TestCase):
         shutil.rmtree(self.d)
 
     def test_run_with_the_plan_end_to_end(self):
-        code, text, err = run(["run", "--plan", self.plan, "--offline", RELIANCE, "--now", NOW, "--write", self.out])
+        code, text, err = run(["run", "--plan", self.plan, "--offline", RELIANCE, "--now", NOW, "--zero-slip", "--write", self.out])
         self.assertEqual(code, 0, err)
         self.assertIn("target first   19.2 %", text)
         self.assertIn("Leans toward the target: target first 19.2 % vs stop first 13.9 %.", text)
@@ -600,7 +603,7 @@ class Cli(unittest.TestCase):
         self.assertEqual(doc["plan"]["from"], self.plan)
 
     def test_json_output(self):
-        code, text, _ = run(["run", "--plan", self.plan, "--offline", RELIANCE, "--now", NOW, "--json"])
+        code, text, _ = run(["run", "--plan", self.plan, "--offline", RELIANCE, "--now", NOW, "--zero-slip", "--json"])
         self.assertEqual(code, 0)
         doc = json.loads(text)
         self.assertEqual(doc["mc"]["p_stop"], 0.1388)
@@ -611,7 +614,7 @@ class Cli(unittest.TestCase):
     def test_the_plan_as_flags_matches_the_file(self):
         code, text, err = run(["run", "--symbol", "reliance", "--date", "2026-10-19", "--entry", "1227.8",
                                "--stop", "1215.3", "--target", "1240.3", "--entry-time", "09:50",
-                               "--offline", RELIANCE, "--now", NOW, "--json"])
+                               "--offline", RELIANCE, "--now", NOW, "--zero-slip", "--json"])
         self.assertEqual(code, 0, err)
         doc = json.loads(text)
         self.assertEqual((doc["mc"]["p_target"], doc["mc"]["p_green"], doc["mc"]["avg_R_net"]), (0.1916, 0.522, -0.058))
@@ -619,7 +622,7 @@ class Cli(unittest.TestCase):
         self.assertEqual((doc["history"]["target"], doc["history"]["stop"], doc["history"]["avg_R"]), (14, 10, 0.119))
         code, text, err = run(["run", "--symbol", "RELIANCE.NS", "--date", "2026-10-19", "--entry", "1227.8",
                                "--stop", "1215.3", "--target", "1240.3", "--entry-time", "09:50", "--qty", "100",
-                               "--offline", RELIANCE, "--now", NOW, "--json"])
+                               "--offline", RELIANCE, "--now", NOW, "--zero-slip", "--json"])
         self.assertEqual(json.loads(text)["mc"]["avg_R_net"], -0.026)
         code, _, err = run(["run", "--symbol", "RELIANCE", "--entry", "1227.8", "--offline", RELIANCE])
         self.assertEqual(code, 1)
@@ -655,7 +658,7 @@ class Cli(unittest.TestCase):
         self.assertEqual(run([])[0], 1)
 
     def test_chart(self):
-        run(["run", "--plan", self.plan, "--offline", RELIANCE, "--now", NOW, "--write", self.out])
+        run(["run", "--plan", self.plan, "--offline", RELIANCE, "--now", NOW, "--zero-slip", "--write", self.out])
         code, text, _ = run(["chart", "--from", self.out])
         self.assertEqual(code, 0)
         lines = text.splitlines()
@@ -666,7 +669,7 @@ class Cli(unittest.TestCase):
         self.assertIn("09:50", text)
         self.assertIn("15:00", text)
         self.assertEqual(lines[-3], "Leans toward the target: target first 19.2 % vs stop first 13.9 %.")
-        code, again, _ = run(["chart", "--plan", self.plan, "--offline", RELIANCE, "--now", NOW])
+        code, again, _ = run(["chart", "--plan", self.plan, "--offline", RELIANCE, "--now", NOW, "--zero-slip"])
         self.assertEqual(again, text)
 
 
@@ -762,6 +765,66 @@ class CasAndKite(unittest.TestCase):
         self.assertIn("(broker candles)", text)
         self.assertIn("(--cas yes)", text)
         self.assertIn("09:50 to 15:00 IST (the default flat-by; 62 five-minute bars)", text)
+
+
+class ExecutionRealism(unittest.TestCase):
+    def test_default_slippage_reduces_net_r_and_prints_label(self):
+        zero = tm.time_machine(TEXT, plan(), NOW_UTC, zero_slip=True)
+        real = tm.time_machine(TEXT, plan(), NOW_UTC, zero_slip=False)
+        self.assertLess(real["mc"]["avg_R_net"], zero["mc"]["avg_R_net"])
+        self.assertIn("scenario, not a prediction", real["note"].lower())
+        self.assertIn("56 full sessions", real["note"])
+        self.assertIn("triggered", real["note"])
+
+    def test_gap_open_stop_and_session_volume_filters(self):
+        # Construct 2-bar opening range (10m: 09:15, 09:20) + early 09:25 breakout, valid 09:35 breakout,
+        # gap-open below stop, and late 14:50 breakout
+        def bar(slot, o, h, l, c, v=1000):
+            return {"date": "2026-10-12", "slot": slot, "start": tm.clock(tm.OPEN_MIN + 5 * slot),
+                    "o": o, "h": h, "l": l, "c": c, "v": v}
+
+        # Session 1: 5-min OR (09:15), 09:25 close bar breaks OR high (blocked by 09:30 filter),
+        # 09:35 close bar breaks with volume, next bar gaps open at 118.0 below stop 119.0
+        s1 = [bar(0, 120.0, 121.0, 119.0, 120.0, 1000)]
+        for i in range(1, 72):
+            if i == 1:      # 09:25 close -> blocked by 09:30 filter
+                s1.append(bar(i, 120.5, 122.0, 120.5, 121.5, 2000))
+            elif i == 3:    # 09:35 close -> valid entry at 121.5, stop = 119.0 (or_low)
+                s1.append(bar(i, 120.5, 122.0, 120.5, 121.5, 2000))
+            elif i == 4:    # gap open below stop 119.0
+                s1.append(bar(i, 118.0, 118.5, 117.5, 118.2, 2000))
+            else:
+                s1.append(bar(i, 120.0, 120.5, 119.5, 120.0, 500))
+        # Session 2: only 14:50 bar breaks out -> blocked by 14:45 cutoff
+        s2 = [bar(0, 120.0, 121.0, 119.0, 120.0, 1000)]
+        for i in range(1, 72):
+            if i == 66:     # 14:45 bar closes at 14:50 > 14:45 cutoff
+                s2.append(bar(i, 120.5, 122.0, 120.5, 121.5, 2000))
+            else:
+                s2.append(bar(i, 120.0, 120.5, 119.5, 120.0, 500))
+        # Session 3: 09:35 bar breaks out on low volume (200 < 1.5 * 1000) -> blocked by min_volume_ratio
+        s3 = [bar(0, 120.0, 121.0, 119.0, 120.0, 1000)]
+        for i in range(1, 72):
+            if i == 3:
+                s3.append(bar(i, 120.5, 122.0, 120.5, 121.5, 200))
+            else:
+                s3.append(bar(i, 120.0, 120.5, 119.5, 120.0, 500))
+
+        rule = {"setup": "orb", "or_minutes": 5, "stop_rule": "or_low", "target_r": 1.0}
+        res = tm.history_replay(
+            [("2026-10-12", s1), ("2026-10-13", s2), ("2026-10-14", s3)],
+            rule, 68, lambda e, r: 10,
+            entry_slip_ticks=1, exit_slip_ticks=2, gap_aware=True,
+            no_entries_before="09:30", no_entries_after="14:45", min_volume_ratio=1.5,
+        )
+        self.assertEqual(res["triggered"], 1)
+        tr = res["trades"][0]
+        self.assertEqual(tr["date"], "2026-10-12")
+        self.assertEqual(tr["time"], "09:35")
+        self.assertEqual(tr["outcome"], "stop")
+        # 118.0 gap open - 2 ticks of 0.01 = 117.98
+        self.assertEqual(tr["exit_price"], 117.98)
+        self.assertLess(tr["R"], -1.0)
 
 
 if __name__ == "__main__":

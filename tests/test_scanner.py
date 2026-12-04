@@ -3,7 +3,6 @@ import gzip
 import io
 import json
 import os
-import shutil
 import tempfile
 import unittest
 import urllib.error
@@ -12,8 +11,6 @@ from contextlib import redirect_stdout, redirect_stderr
 from _load import load, FIX
 
 scan = load("india-scanner", "scan")
-# hermetic: never read a trader-in/fo_list.txt cache from wherever the tests run
-scan.DEFAULT_FO_LIST = os.path.join(tempfile.gettempdir(), "india-scanner-tests-no-cache", "fo_list.txt")
 
 SDIR = os.path.join(FIX, "india-scanner")
 WALL = os.path.join(SDIR, "nifty50-5m-2026-10-19.json.gz")      # NIFTY 50, real Yahoo 5-min, Oct 16 tail + Oct 19
@@ -471,13 +468,14 @@ class Orb(unittest.TestCase):
 
 class Cli(unittest.TestCase):
     def setUp(self):
-        self.d = tempfile.mkdtemp()
+        work = tempfile.TemporaryDirectory()
+        self.addCleanup(work.cleanup)
+        self.d = work.name
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(self.d)
         self.t = os.path.join(self.d, "trader-in")
         self.wl = os.path.join(self.t, "watchlist.json")
         self.uni = os.path.join(self.t, "universe.txt")
-
-    def tearDown(self):
-        shutil.rmtree(self.d)
 
     def doc(self, path):
         with open(path, encoding="utf-8") as fh:
@@ -486,7 +484,7 @@ class Cli(unittest.TestCase):
     def test_universe_then_orb_the_worked_example(self):
         code, text, _ = run(["universe", "--offline", NSE, "--out", self.uni, "--fo-list", FO])
         self.assertEqual(code, 0)
-        self.assertIn("9 CAS stocks end continuous trading at 15:15", text)
+        self.assertIn("9 CAS stocks, 8 non-CAS stocks", text)
         self.assertIn("Kept 17 NSE equities (series EQ).", text)
         self.assertIn("Trade-to-trade (no intraday): 3 BE, 2 BZ (left out", text)
         lines = read(self.uni).splitlines()

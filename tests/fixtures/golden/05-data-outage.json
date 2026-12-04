@@ -1,0 +1,39 @@
+{
+  "name": "05-data-outage",
+  "synthetic": true,
+  "description": "Synthetic golden day: latency guard skips sub-2s tick, outage leaves position open until feed returns cleanly.",
+  "starting_cash": 50000.0,
+  "now": "2026-10-19 09:50",
+  "order": {
+    "tradingsymbol": "RELIANCE",
+    "exchange": "NSE",
+    "transaction_type": "BUY",
+    "quantity": 30,
+    "product": "MIS",
+    "order_type": "MARKET",
+    "decision_time": "2026-10-19T09:50:00+05:30",
+    "plan": {
+      "symbol": "RELIANCE",
+      "exchange": "NSE",
+      "entry": 1227.8,
+      "stop": 1215.3,
+      "target": 1240.3,
+      "setup": "orb",
+      "cas": true,
+      "flat_by": "auto"
+    }
+  },
+  "snapshots": [
+    {"symbol": "RELIANCE", "exchange": "NSE", "price": 1227.0, "time": "2026-10-19T09:50:01+05:30", "source": "kite-mcp"},
+    {"symbol": "RELIANCE", "exchange": "NSE", "price": 1228.0, "time": "2026-10-19T09:50:05+05:30", "source": "kite-mcp"},
+    {"symbol": "RELIANCE", "exchange": "NSE", "price": 1242.0, "time": "2026-10-19T10:06:00+05:30", "source": "kite-mcp"}
+  ],
+  "expected": {
+    "open_positions": 0,
+    "closed_count": 1,
+    "entry_price": 1228.1,
+    "exit_price": 1240.3,
+    "exit_reason": "target",
+    "gross_inr": 366.0
+  }
+}

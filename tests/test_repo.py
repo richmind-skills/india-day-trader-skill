@@ -6,14 +6,15 @@ import unittest
 from _load import ROOT
 
 SKILLS = ["india-scanner", "india-news", "india-entry", "india-exit", "india-timemachine",
-          "india-risk", "india-budget", "india-broker", "india-alerts", "india-analyst",
-          "india-insiders"]
-ABOUT = ("11 Claude skills for day trading Indian stocks on NSE and BSE: scan thousands of charts, "
+          "india-risk", "india-budget", "india-broker", "india-paper", "india-profile",
+          "india-allocate", "india-autopilot", "india-alerts", "india-analyst", "india-insiders"]
+ABOUT = ("15 Claude skills for day trading Indian stocks on NSE and BSE: scan thousands of charts, "
          "track corporate announcements, time every entry and exit, and replay every outcome before "
          "you risk a rupee.")
 # skills on the way to an order carry the safety block
-ORDER_PATH = ["india-scanner", "india-entry", "india-exit", "india-timemachine", "india-budget",
-              "india-insiders", "india-risk", "india-broker", "india-alerts"]
+ORDER_PATH = ["india-scanner", "india-entry", "india-exit", "india-timemachine", "india-allocate",
+              "india-profile", "india-budget", "india-insiders", "india-risk", "india-broker",
+              "india-paper", "india-autopilot", "india-alerts"]
 US_ONLY = ["trader/plan.json", "trader/orders.json", "place_stock_order", "New York time"]
 
 
@@ -26,14 +27,14 @@ def frontmatter(path):
 
 def every_text_file():
     for base, dirs, files in os.walk(ROOT):
-        dirs[:] = [d for d in dirs if d not in (".git", "__pycache__")]
+        dirs[:] = [d for d in dirs if d not in (".git", "__pycache__", "trader-in")]
         for f in files:
             if f.endswith((".md", ".py", ".json", ".csv", ".txt", ".xml")) or f == "LICENSE":
                 yield os.path.join(base, f)
 
 
 class Repo(unittest.TestCase):
-    def test_eleven_skill_folders_at_the_root(self):
+    def test_skill_folders_at_the_root(self):
         found = sorted(d for d in os.listdir(ROOT)
                        if os.path.isfile(os.path.join(ROOT, d, "SKILL.md")))
         self.assertEqual(found, sorted(SKILLS))
@@ -84,7 +85,10 @@ class Repo(unittest.TestCase):
         for s in SKILLS:
             folder = os.path.join(ROOT, s)
             for f in os.listdir(folder):
-                with open(os.path.join(folder, f), encoding="utf-8", errors="replace") as fh:
+                path = os.path.join(folder, f)
+                if f == "__pycache__" or not os.path.isfile(path):
+                    continue
+                with open(path, encoding="utf-8", errors="replace") as fh:
                     text = fh.read()
                 for old in US_ONLY:
                     self.assertNotIn(old, text, "%s/%s: %s" % (s, f, old))
@@ -123,6 +127,28 @@ class Repo(unittest.TestCase):
             cfg = json.load(fh)
         self.assertIs(cfg["paper"], True)
         self.assertIs(cfg.get("allow_options", False), False)
+
+    def test_no_secrets_in_repo_and_gitignore_covers_local_configs(self):
+        with open(os.path.join(ROOT, ".gitignore"), encoding="utf-8") as fh:
+            gi = fh.read()
+        for entry in ("trader-in/", "config/settings.json", "*.env", "secrets/"):
+            self.assertIn(entry, gi)
+        from india_core.secrets import scan_text_for_secrets
+        for path in every_text_file():
+            rel = os.path.relpath(path, ROOT)
+            if rel.startswith(os.path.join("tests", "fixtures")) or rel.startswith("tests" + os.sep):
+                continue
+            with open(path, encoding="utf-8", errors="replace") as fh:
+                text = fh.read()
+            self.assertEqual(scan_text_for_secrets(text), [], "%s matched secret pattern" % rel)
+
+    def test_tax_guide_covers_2026_27_and_ca_fields(self):
+        with open(os.path.join(ROOT, "docs", "tax-guide.md"), encoding="utf-8") as fh:
+            text = fh.read()
+        for required in ("Tax Year 2026-27", "Income-tax Act, 2025", "Income-tax Act, 1961",
+                         "incometax.gov.in", "Income classification", "turnover", "Tax audit",
+                         "Loss set-off", "not tax or legal advice"):
+            self.assertIn(required, text)
 
 
 if __name__ == "__main__":

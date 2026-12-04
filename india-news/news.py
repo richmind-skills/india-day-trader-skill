@@ -57,7 +57,14 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 
-IST = _dt.timezone(_dt.timedelta(hours=5, minutes=30))
+# The shared package is a sibling of the skill folders.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+from india_core.market import (  # noqa: E402
+    IST,
+    to_ist,
+)
+from india_core.paths import work_path  # noqa: E402
+
 NSE_HOME = "https://www.nseindia.com/"
 # The home page answers 403 to scripts at times; this page hands out the same cookies.
 NSE_WARM = ["https://www.nseindia.com/companies-listing/corporate-filings-insider-trading", NSE_HOME]
@@ -130,13 +137,6 @@ class NewsError(Exception):
 
 # ---------------------------------------------------------------- time
 
-def to_ist(utc):
-    """Aware (or naive UTC) datetime -> naive India wall-clock time (UTC+05:30, no DST)."""
-    if utc.tzinfo is None:
-        utc = utc.replace(tzinfo=_dt.timezone.utc)
-    return utc.astimezone(IST).replace(tzinfo=None)
-
-
 def parse_time(value):
     """RFC 822 (RSS), ISO 8601 or NSE's "21-Oct-2026 22:44:39" (IST) -> aware UTC datetime, or None."""
     value = (value or "").strip()
@@ -194,8 +194,8 @@ def load_json(path):
     return None
 
 
-def watch_from_files(portfolio="trader-in/portfolio.json", watchlist="trader-in/watchlist.json",
-                     plan="trader-in/plan.json"):
+def watch_from_files(portfolio=work_path("portfolio.json"), watchlist=work_path("watchlist.json"),
+                     plan=work_path("plan.json")):
     """{symbol: {"name", "exchange"}}: the scanner's hits, the planned trade and your holdings."""
     out = {}
 
@@ -677,10 +677,10 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--symbols", "--tickers", nargs="*", dest="symbols",
                     help="NSE symbols; default: watchlist + plan + portfolio")
-    ap.add_argument("--portfolio", default="trader-in/portfolio.json")
-    ap.add_argument("--watchlist", default="trader-in/watchlist.json")
-    ap.add_argument("--plan", default="trader-in/plan.json")
-    ap.add_argument("--state", default="trader-in/state/news.json")
+    ap.add_argument("--portfolio", default=work_path("portfolio.json"))
+    ap.add_argument("--watchlist", default=work_path("watchlist.json"))
+    ap.add_argument("--plan", default=work_path("plan.json"))
+    ap.add_argument("--state", default=work_path("state/news.json"))
     ap.add_argument("--hours", type=float, default=48, help="ignore items older than this")
     ap.add_argument("--all", action="store_true", help="show seen items too")
     ap.add_argument("--routine", action="store_true",
@@ -741,4 +741,10 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    # The output carries the rupee sign: a Windows console (cp1252) cannot print it, so write UTF-8.
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
     sys.exit(main())

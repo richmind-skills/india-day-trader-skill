@@ -70,6 +70,10 @@ import urllib.parse
 import urllib.request
 import xml.etree.ElementTree as ET
 
+# The shared package is a sibling of the skill folders.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+from india_core.paths import work_path  # noqa: E402
+
 IST = _dt.timezone(_dt.timedelta(hours=5, minutes=30))
 NSE_HOME = "https://www.nseindia.com/"
 # The home page answers 403 to scripts at times; this page hands out the same cookies.
@@ -781,7 +785,7 @@ def main(argv=None):
     ap.add_argument("--transcripts", action="store_true",
                     help="list the latest concall transcript / recording / presentation filings")
     ap.add_argument("--metrics", metavar="FILE", help="merge a row per symbol into this JSON")
-    ap.add_argument("--cache", default="trader-in/state/results-cache.json")
+    ap.add_argument("--cache", default=work_path("state/results-cache.json"))
     ap.add_argument("--no-cache", action="store_true")
     ap.add_argument("--offline", metavar="DIR")
     ap.add_argument("--today", help="YYYY-MM-DD, for reproducible runs")
@@ -846,4 +850,10 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    # The output carries the rupee sign: a Windows console (cp1252) cannot print it, so write UTF-8.
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
     sys.exit(main())

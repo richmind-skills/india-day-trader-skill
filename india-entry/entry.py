@@ -62,7 +62,9 @@ Data: Yahoo's free chart JSON (unofficial, can lag, bars not single trades)
   calls any broker itself and runs on free Yahoo data alone.
 
 Exit codes: check 0 = triggered, 1 = anything else or an error. watch 0 on a
-trigger, 1 otherwise. watchlist 0 when at least one symbol triggered.
+current trigger, 2 on a late trigger, 1 otherwise. A late result is still a
+historical trigger, not a current entry. watchlist 0 when at least one symbol
+triggered.
 """
 
 import argparse
@@ -80,6 +82,26 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+# The shared package is a sibling of the skill folders.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+from india_core.market import (  # noqa: E402
+    CAS_START,
+    IST,
+    IST_OFFSET,
+    PREOPEN_NEW,
+    ist_to_utc,
+    detailed_session_rules as session_rules,
+    format_rule_versions,
+    rule_versions,
+    to_ist,
+)
+from india_core.paths import work_path  # noqa: E402
+from india_core.provenance import make_provenance  # noqa: E402
+from india_core.calendar import (
+    ENTRY_HOLIDAY_LABELS, NSE_HOLIDAYS_2026, parse_holidays, read_holidays, trading_day as regular_trading_day,
+)
+from india_core.fo import cas_status as shared_cas_status, parse_cas_flag, parse_fo_list, refresh_fo_list
+
 UA = "Mozilla/5.0 (compatible; india-day-trader-skill/1.0; +https://github.com/)"
 BROWSER_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/130 Safari/537.36")
@@ -91,37 +113,14 @@ HOSTS = ("query1", "query2")
 INTERVALS = {"1m": 60, "5m": 300}
 DEFAULTS = {"no_entries_before": "09:30", "no_entries_after": "14:45"}
 EPOCH = datetime.datetime(1970, 1, 1)
-IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
-IST_OFFSET = datetime.timedelta(hours=5, minutes=30)
 HOLIDAY_URL = "https://www.nseindia.com/api/holiday-master?type=trading"
-HOLIDAY_CACHE = "trader-in/holidays.json"
+HOLIDAY_CACHE = work_path("holidays.json")
 NSE_COOKIE_PAGE = "https://www.nseindia.com/companies-listing/corporate-filings-insider-trading"
 HOLIDAY_MAX_AGE = 7 * 86400
 
 # NSE capital-market trading holidays 2026 (NSE CM list, read 2026-10-23). The live list
 # from nseindia.com, cached in trader-in/holidays.json, is merged on top of this.
-NSE_HOLIDAYS = {
-    "2026-01-15": "NSE trading holiday",
-    "2026-01-26": "Republic Day",
-    "2026-02-15": "Mahashivratri",
-    "2026-03-03": "Holi",
-    "2026-03-21": "Id-ul-Fitr (Ramzan Id)",
-    "2026-03-26": "Shri Ram Navami",
-    "2026-03-31": "Shri Mahavir Jayanti",
-    "2026-04-03": "Good Friday",
-    "2026-04-14": "Dr. Baba Saheb Ambedkar Jayanti",
-    "2026-05-01": "Maharashtra Day",
-    "2026-05-28": "Bakri Id",
-    "2026-06-26": "Muharram",
-    "2026-08-15": "Independence Day",
-    "2026-09-14": "Ganesh Chaturthi",
-    "2026-10-02": "Mahatma Gandhi Jayanti",
-    "2026-10-20": "Dussehra",
-    "2026-11-08": "Diwali Laxmi Pujan (Muhurat trading session only)",
-    "2026-11-10": "Diwali Balipratipada",
-    "2026-11-24": "Guru Nanak Jayanti",
-    "2026-12-25": "Christmas",
-}
+NSE_HOLIDAYS = dict(NSE_HOLIDAYS_2026, **ENTRY_HOLIDAY_LABELS)
 CALENDAR_YEARS = {2026}
 OPEN = datetime.time(9, 15)
 CLOSE = datetime.time(15, 30)
@@ -136,14 +135,6 @@ _Err = EntryError
 
 
 # ---------------------------------------------------------------- time (IST is a fixed UTC+05:30)
-
-def to_ist(utc):
-    return utc.replace(tzinfo=None) + IST_OFFSET
-
-
-def ist_to_utc(local):
-    return local.replace(tzinfo=None) - IST_OFFSET
-
 
 def utc_now():
     return datetime.datetime.now(datetime.timezone.utc).replace(microsecond=0, tzinfo=None)
@@ -206,42 +197,8 @@ def ampm(t):
 
 # ---------------------------------------------------------------- the NSE calendar
 
-def _parse_day(text):
-    s = str(text).strip()
-    for fmt in ("%Y-%m-%d", "%d-%b-%Y", "%d-%B-%Y", "%d/%m/%Y"):
-        try:
-            return datetime.datetime.strptime(s, fmt).date().isoformat()
-        except ValueError:
-            pass
-    return None
-
-
 def holidays_from_doc(doc):
-    """{iso date: name} from the NSE answer ({"CM": [{"tradingDate": "26-Jan-2026", ...}]})
-    or a cache: {"holidays": {date: name}} or {"holidays": [{"date"|"tradingDate": .., "name"|"description": ..}]}
-    or a plain list of dates."""
-    out = {}
-    if isinstance(doc, dict):
-        items = doc.get("holidays")
-        if items is None:
-            items = doc.get("CM")
-        if items is None:
-            items = []
-    else:
-        items = doc
-    if isinstance(items, dict):
-        items = [{"date": k, "name": v} for k, v in items.items()]
-    for it in items or []:
-        if isinstance(it, str):
-            d, name = _parse_day(it), "NSE trading holiday"
-        elif isinstance(it, dict):
-            d = _parse_day(it.get("date") or it.get("tradingDate") or "")
-            name = it.get("name") or it.get("description") or "NSE trading holiday"
-        else:
-            continue
-        if d:
-            out[d] = str(name).strip()
-    return out
+    return parse_holidays(doc, default_name="NSE trading holiday")
 
 
 def _nse_session_get(url, timeout=15):
@@ -275,10 +232,9 @@ def load_holidays(path=HOLIDAY_CACHE, fetch=True, now_utc=None):
     cached, age = {}, None
     if path and os.path.exists(path):
         try:
-            with open(path, encoding="utf-8") as fh:
-                cached = holidays_from_doc(json.load(fh))
+            cached = read_holidays(path, default_name="NSE trading holiday")
             age = time.time() - os.path.getmtime(path)
-        except (OSError, ValueError):
+        except OSError:
             cached = {}
     note = ""
     if fetch and (not cached or age is None or age > HOLIDAY_MAX_AGE):
@@ -299,13 +255,7 @@ def load_holidays(path=HOLIDAY_CACHE, fetch=True, now_utc=None):
 
 
 def trading_day(d):
-    """(is_trading_day, reason). Weekends and the NSE holiday list."""
-    if d.weekday() >= 5:
-        return False, "weekend"
-    name = NSE_HOLIDAYS.get(d.isoformat())
-    if name:
-        return False, "NSE holiday: " + name
-    return True, ""
+    return regular_trading_day(d, NSE_HOLIDAYS)
 
 
 def session(d, cas=None):
@@ -377,34 +327,9 @@ def chart_range(day, today, interval):
 # ---------------------------------------------------------------- session rules (closing auction) and broker files
 # The same block is copied into india-entry/entry.py and india-exit/exit.py.
 
-CAS_START = datetime.date(2026, 8, 3)       # NSE closing auction session (CAS) 15:15-15:35 for F&O stocks
-PREOPEN_NEW = datetime.date(2026, 9, 7)     # pre-open order entry 09:00-09:10 from this day (09:00-09:08 before)
-FO_LIST_URL = "https://nsearchives.nseindia.com/content/fo/fo_mktlots.csv"
-FO_CACHE = "trader-in/fo_list.txt"
-FO_MAX_AGE = 7 * 86400
-FO_INDEXES = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50", "NIFTYFPI"}
+FO_CACHE = work_path("fo_list.txt")
 SOURCE_LABEL = {"yahoo": "Yahoo, free, can lag", "broker": "broker candles", "broker-ltp": "broker, live",
                 "flags": "your price"}
-
-
-def session_rules(cas, day):
-    """The day's session for one stock. cas: True / False / None (unknown -> the stricter CAS rules).
-    Zerodha MIS auto square-off: CAS stocks 15:12, others 15:25 (support.zerodha.com, read 2026-10-23)."""
-    strict = cas is not False and day >= CAS_START
-    return {
-        "open": "09:15",
-        "close": "15:15" if strict else "15:30",        # end of continuous trading
-        "square_off": "15:12" if strict else "15:25",   # Zerodha MIS auto square-off
-        "flat_by_default": "15:00" if strict else "15:10",
-        "no_entries_after_default": "14:45",
-        "bars_5m": 72 if strict else 75,
-        "pre_open": "09:00-09:10" if day >= PREOPEN_NEW else "09:00-09:08",
-        "cas": cas, "strict": strict,
-        "label": ("CAS stock (F&O): continuous trading ends 15:15, Zerodha squares off MIS at 15:12" if strict and cas
-                  else "F&O list unknown: using the stricter CAS rules (continuous trading ends 15:15, "
-                       "Zerodha squares off MIS at 15:12)" if strict
-                  else "non-CAS stock: trades to 15:30, Zerodha squares off MIS at 15:25"),
-    }
 
 
 def _fetch_text(url, timeout=20):
@@ -420,85 +345,16 @@ def _fetch_text(url, timeout=20):
     raise OSError(str(err))
 
 
-def parse_fo_list(text):
-    """NSE fo_mktlots.csv (UNDERLYING, SYMBOL, lots...) or our cache (one symbol a line) -> set of stock symbols."""
-    lines = [x for x in text.splitlines() if x.strip()]
-    out = set()
-    if lines and lines[0].strip().upper().startswith("UNDERLYING"):
-        for row in csv.reader(io.StringIO("\n".join(lines[1:]))):
-            if len(row) < 2:
-                continue
-            und, sym = row[0].strip().upper(), row[1].strip().upper()
-            if not sym or und.startswith("NIFTY") or sym in FO_INDEXES or sym == "SYMBOL":
-                continue
-            out.add(sym)
-        return out
-    for x in lines:
-        x = x.strip()
-        if not x.startswith("#"):
-            out.add(x.upper())
-    return out
-
-
 def load_fo_list(path=FO_CACHE, fetch=True):
-    """(set of F&O stock symbols or None, note). Cache refreshed when older than 7 days."""
-    have, age = None, None
-    if path and os.path.exists(path):
-        try:
-            with open(path, encoding="utf-8", errors="replace") as fh:
-                text = fh.read()
-            have = parse_fo_list(text)
-            m = re.match(r"#\s*fetched\s+(\d{4}-\d{2}-\d{2})", text)
-            if m:
-                age = (datetime.date.today() - datetime.date.fromisoformat(m.group(1))).days * 86400
-            else:
-                age = time.time() - os.path.getmtime(path)
-        except (OSError, ValueError):
-            have = None
-    if have and (age is not None and age <= FO_MAX_AGE or not fetch):
-        return have, ""
-    if not fetch:
-        return None, "no F&O list (%s) offline: using the stricter CAS rules" % path
-    try:
-        fresh = parse_fo_list(_fetch_text(FO_LIST_URL))
-        if not fresh:
-            raise OSError("empty list")
-    except OSError as e:
-        if have:
-            return have, "NSE's F&O list did not refresh (%s): using the cached one" % e
-        return None, "NSE's F&O list did not load (%s): using the stricter CAS rules" % e
-    try:
-        d = os.path.dirname(path)
-        if d:
-            os.makedirs(d, exist_ok=True)
-        with open(path, "w", encoding="utf-8") as fh:
-            fh.write("# fetched %s from %s\n" % (datetime.date.today().isoformat(), FO_LIST_URL))
-            fh.write("\n".join(sorted(fresh)) + "\n")
-    except OSError:
-        pass
-    return fresh, ""
+    return refresh_fo_list(path, _fetch_text if fetch else None)
 
 
 def cas_status(sym, flag=None, cfg=None, fo=None):
-    """True (CAS stock), False (not), None (unknown). --cas yes|no wins, then the config's
-    cas_symbols_extra / non_cas_symbols, then NSE's F&O list. BSE lines follow the NSE status."""
-    if flag:
-        f = str(flag).strip().lower()
-        if f in ("yes", "y", "true", "1"):
-            return True
-        if f in ("no", "n", "false", "0"):
-            return False
-        if f not in ("auto", ""):
-            raise _Err("--cas is yes, no or auto, not %r" % flag)
-    cfg = cfg or {}
-    s = sym.upper()
-    if s in [str(x).upper() for x in (cfg.get("non_cas_symbols") or [])]:
-        return False
-    if s in [str(x).upper() for x in (cfg.get("cas_symbols_extra") or [])]:
-        return True
-    if fo is None:
-        return None
-    return s in fo
+    try:
+        flag = parse_cas_flag(flag)
+    except ValueError as exc:
+        raise _Err(str(exc)) from exc
+    return shared_cas_status(sym, cfg=cfg, fo=fo, flag=flag)[0]
 
 
 def _broker_ts(text):
@@ -812,6 +668,7 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
     rules = session_rules(cas, day)
     src = chart.get("source") or "yahoo"
     res = {"symbol": chart["symbol"], "exchange": chart.get("exchange") or "NSE", "source": src,
+           "rule_versions": rule_versions(day),
            "cas": cas, "session_close": rules["close"], "square_off": rules["square_off"],
            "session_label": rules["label"],
            "yahoo_symbol": chart.get("yahoo"), "currency": "INR", "setup": setup, "side": "buy",
@@ -925,7 +782,9 @@ def evaluate(chart, now_utc, setup="orb", or_minutes=15, interval="5m", level=No
         res["trigger"] = {"time": ampm(trig["end"]), "close_time": hm(trig["end"]), "bar_start": hm(trig["et"]),
                           "bar_index": trig["slot"], "price": r2(trig["c"]), "close": trig["c"],
                           "volume": trig["v"], "volume_x": r2(vx), "pct_over": r2(100.0 * (trig["c"] / lvl - 1))}
-        res["minutes_since"] = int((local - trig["end"]).total_seconds() // 60)
+        res["trigger_age_seconds"] = max(0, int((local - trig["end"]).total_seconds()))
+        res["minutes_since"] = res["trigger_age_seconds"] // 60
+        res["late"] = res["trigger_age_seconds"] > step
         if dt and utc_of(dt) < ist_to_utc(trig["end"]):
             res["data_note"] = ("Yahoo's last trade is %s, before this bar closed: its close can still move a tick or two"
                                 % to_ist(utc_of(dt)).strftime("%H:%M:%S"))
@@ -968,16 +827,33 @@ def entry_doc(res, now_utc):
     yahoo_symbol, currency and prev_close."""
     t = res.get("trigger") or {}
     orr = res.get("opening_range")
+    retrieved = iso(now_utc)
+    exch_ts = t.get("time") or retrieved
+    src = res.get("source") or "yahoo"
     return {"created_by": "india-entry", "symbol": res["symbol"], "exchange": res.get("exchange") or "NSE",
             "yahoo_symbol": res.get("yahoo_symbol"), "currency": "INR",
             "setup": res["setup"], "side": "buy",
             "date": res["date"], "status": res["status"], "time": t.get("time"), "bar_start": t.get("bar_start"),
+            "rule_versions": res.get("rule_versions"),
+            "signal_time": t.get("time"), "late": bool(res.get("late")),
+            "trigger_age_seconds": res.get("trigger_age_seconds"),
             "bar_index": t.get("bar_index"), "price": t.get("price"), "level": res.get("level"),
             "interval": res["interval"],
             "opening_range": {"high": orr["high"], "low": orr["low"], "minutes": orr["minutes"]} if orr else None,
             "prev_close": res.get("prev_close"), "cas": res.get("cas"), "session_close": res.get("session_close"),
             "square_off": res.get("square_off"),
-            "source": res.get("source") or "yahoo", "checked_at": iso(now_utc), "reason": res.get("reason")}
+            "source": src, "checked_at": retrieved, "reason": res.get("reason"),
+            "provenance": make_provenance(
+                source=src,
+                exchange=res.get("exchange") or "NSE",
+                symbol=res["symbol"],
+                instrument_token=res.get("instrument_token") or res["symbol"],
+                exchange_timestamp=exch_ts,
+                retrieval_timestamp=retrieved,
+                timezone="Asia/Kolkata",
+                interval=res["interval"],
+                adjustment_status="unadjusted",
+            )}
 
 
 def write_json(path, doc):
@@ -1024,24 +900,27 @@ def describe(res):
     label = PHASE_LABEL.get(res["phase"]) or LABEL.get(res["status"], res["status"].upper())
     t = res.get("trigger")
     if t:
-        out.append("TRIGGERED %s at %s: the %s bar (bar %d) closed above %s %s (%+.2f%%%s%s)." % (
+        late_prefix = "LATE, do not chase. Original signal time: %s. " % t["time"] if res.get("late") else ""
+        out.append("%sTRIGGERED %s at %s: the %s bar (bar %d) closed above %s %s (%+.2f%%%s%s)." % (
+            late_prefix,
             t["time"], inr(t["price"]), short(datetime.datetime.strptime(t["bar_start"], "%H:%M")), t["bar_index"],
             "the range high" if res["setup"] == "orb" else "the level", inr(res["level"]), t["pct_over"],
             (", %.2fx the range's volume" % t["volume_x"]) if res.get("min_volume_x") and t.get("volume_x") else "",
             tag))
         step = INTERVALS[res["interval"]] // 60
-        if res.get("minutes_since", 0) > step and res.get("last"):
-            out.append("That was %d minutes ago; the last close is %s (%s bar%s). A late entry is a different "
-                       "trade: the price, the stop distance and the odds have moved." % (
+        if res.get("late") and res.get("last"):
+            out.append("That signal was %d minutes ago; the last close is %s (%s bar%s). The price, stop distance "
+                       "and risk have changed." % (
                            res["minutes_since"], inr(res["last"]["close"]), res["last"]["bar_start"], tag))
         if res.get("data_note"):
             out.append(res["data_note"] + ".")
-        if res.get("minutes_since", 0) > step:
+        if res.get("late"):
             out.append("Nothing was placed.")
         else:
             out.append("This is the moment to get in, if you take the trade. Nothing was placed.")
-        out.append("Next: set the stop and target BEFORE you buy: /india-exit "
-                   "(exit.py plan --from trader-in/entry.json).")
+        if not res.get("late"):
+            out.append("Next: set the stop and target BEFORE you buy: /india-exit "
+                       "(exit.py plan --from trader-in/entry.json).")
     else:
         out.append("%s  %s%s." % (label, res["reason"], (" (%s)" % src) if res.get("last") or res.get("level") else ""))
         f = res.get("forming")
@@ -1064,6 +943,8 @@ def describe(res):
     if not res.get("calendar_known"):
         out.append("No NSE holiday list for %s here (NSE has not published it, or it did not load): "
                    "check nseindia.com for this date." % res["date"][:4])
+    if res.get("rule_versions"):
+        out.append("Rule versions: " + format_rule_versions(res["rule_versions"]))
     return out
 
 
@@ -1080,8 +961,11 @@ def bar_line(b, res):
         if b["slot"] == n_or - 1:
             note = "opening range set: high %s, low %s" % (inr(orr["high"]), inr(orr["low"]))
     elif t and t["bar_index"] == b["slot"]:
-        note = "TRIGGERED: closed above %s (%+.2f%%). Get in now if you take it: %s, %s" % (
-            inr(lvl), t["pct_over"], t["time"], inr(t["price"]))
+        if res.get("late"):
+            note = "LATE, do not chase: original signal %s at %s" % (t["time"], inr(t["price"]))
+        else:
+            note = "TRIGGERED: closed above %s (%+.2f%%). Get in now if you take it: %s, %s" % (
+                inr(lvl), t["pct_over"], t["time"], inr(t["price"]))
     elif lvl is None:
         note = ""
     elif b["c"] > lvl:
@@ -1314,8 +1198,10 @@ def cmd_watch(a):
     def emit(line):
         print(line, flush=True)
 
-    code, _ = watch_loop(provider, now_fn, sleep_fn, emit, opts, every=a.every, until=until,
-                         on_trigger=on_trigger)
+    code, res = watch_loop(provider, now_fn, sleep_fn, emit, opts, every=a.every, until=until,
+                           on_trigger=on_trigger)
+    if code == 0 and res and res.get("late"):
+        return 2
     return code
 
 
@@ -1394,7 +1280,7 @@ def main(argv=None):
         p.add_argument("--side", default="buy", choices=["buy", "long", "sell", "short"], help="buy only")
         p.add_argument("--now", help='pretend it is this India time, e.g. "2026-10-19 09:50"')
         p.add_argument("--offline", metavar="PATH", help="saved Yahoo chart JSON (.json/.json.gz) or a folder")
-        p.add_argument("--config", default="trader-in/config.json")
+        p.add_argument("--config", default=work_path("config.json"))
         p.add_argument("--holidays", default=HOLIDAY_CACHE, help="NSE holiday cache (default trader-in/holidays.json)")
         p.add_argument("--no-fetch", action="store_true", help="do not fetch the NSE holiday or F&O list")
         p.add_argument("--broker-bars", action="append", metavar="FILE",
@@ -1407,7 +1293,7 @@ def main(argv=None):
     p = sub.add_parser("check", help="the setup's status right now")
     p.add_argument("symbol")
     common(p)
-    p.add_argument("--write", nargs="?", const="trader-in/entry.json", metavar="PATH",
+    p.add_argument("--write", nargs="?", const=work_path("entry.json"), metavar="PATH",
                    help="save the result (default trader-in/entry.json)")
     p.add_argument("--json", action="store_true")
     p = sub.add_parser("watch", help="poll bar by bar until it triggers or expires")
@@ -1415,10 +1301,10 @@ def main(argv=None):
     common(p)
     p.add_argument("--every", type=float, default=30, help="seconds between polls while Yahoo is behind")
     p.add_argument("--until", help="stop at this India time (HH:MM)")
-    p.add_argument("--out", default="trader-in/entry.json", help="where a trigger is written")
+    p.add_argument("--out", default=work_path("entry.json"), help="where a trigger is written")
     p = sub.add_parser("watchlist", help="check every hit in trader-in/watchlist.json")
     common(p)
-    p.add_argument("--watchlist", default="trader-in/watchlist.json")
+    p.add_argument("--watchlist", default=work_path("watchlist.json"))
     p.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
     if not a.cmd:
@@ -1435,4 +1321,10 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    # The output carries the rupee sign: a Windows console (cp1252) cannot print it, so write UTF-8.
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
     sys.exit(main())

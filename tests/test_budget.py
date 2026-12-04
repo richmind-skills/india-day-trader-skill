@@ -140,7 +140,9 @@ class TheExample(unittest.TestCase):
     def test_the_fixture_orders_file_is_what_it_writes(self):
         with open(ORDERS, encoding="utf-8") as fh:
             fixture = json.load(fh)["orders"][0]
-        self.assertEqual(size.entry_order(size.size_trade(plan(), cfg(), today=TODAY)), fixture)
+        order = size.entry_order(size.size_trade(plan(), cfg(), today=TODAY))
+        self.assertEqual(order["plan"].pop("rule_versions"), size.rule_versions(TODAY))
+        self.assertEqual(order, fixture)
 
     def test_cnc_uses_a_two_leg_gtt(self):
         s = size.size_trade(plan(product="CNC"), cfg(), today=TODAY)

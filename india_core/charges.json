@@ -1,0 +1,40 @@
+[
+  {
+    "version": "zerodha-cash-legacy",
+    "effective_from": "2024-10-01",
+    "checked_on": "2026-10-23",
+    "source": "https://zerodha.com/marketintel/bulletin/391488/revision-in-transactions-charges-from-1st-october-2024",
+    "note": "The historical pack model used by the October 2026 fixtures. This is an estimate of modeled charges.",
+    "brokerage_rate": 0.0003,
+    "brokerage_cap": 20.0,
+    "stt_mis_sell": 0.00025,
+    "stt_cnc": 0.001,
+    "exchange_rates": {"NSE": 0.0000297, "BSE": 0.0000375},
+    "sebi_rate": 0.000001,
+    "stamp_mis_buy": 0.00003,
+    "stamp_cnc_buy": 0.00015,
+    "gst_rate": 0.18
+  },
+  {
+    "version": "zerodha-cash-2026-12-04",
+    "effective_from": "2026-12-04",
+    "checked_on": "2026-12-04",
+    "source": [
+      "https://zerodha.com/charges",
+      "https://support.zerodha.com/category/account-opening/resident-individual/ri-charges/articles/exchange-transaction-charges"
+    ],
+    "note": "Pack adoption date for verified NSE/BSE charges including IPFT (NSE ₹10/crore), CDSL DP sell charge (₹13.50 + GST per debit day), and MIS auto square-off fee (₹50 + GST per order when broker-squared-off). Broker contract notes provide actual charges.",
+    "brokerage_rate": 0.0003,
+    "brokerage_cap": 20.0,
+    "stt_mis_sell": 0.00025,
+    "stt_cnc": 0.001,
+    "exchange_rates": {"NSE": 0.0000307, "BSE": 0.0000375},
+    "ipft_rates": {"NSE": 0.000001, "BSE": 0.0},
+    "sebi_rate": 0.000001,
+    "stamp_mis_buy": 0.00003,
+    "stamp_cnc_buy": 0.00015,
+    "dp_sell_charge": 13.5,
+    "auto_square_off_fee": 50.0,
+    "gst_rate": 0.18
+  }
+]

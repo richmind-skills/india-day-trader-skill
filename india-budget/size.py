@@ -53,6 +53,27 @@ import os
 import re
 import sys
 
+# The shared package is a sibling of the skill folders.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+from india_core.market import (  # noqa: E402
+    CAS_START,
+    IST,
+    charges,
+    format_rule_versions,
+    ist_to_utc,
+    round_to_tick,
+    rule_versions,
+    session_rules,
+    tick_size,
+    to_ist,
+)
+from india_core.paths import work_path  # noqa: E402
+from india_core.provenance import make_provenance  # noqa: E402
+from india_core.state import atomic_write_json, ensure_order_intent_ids  # noqa: E402
+from india_core.trading_config import paper_mode, read_trading_config  # noqa: E402
+from india_core.fo import cas_status, read_fo_list as load_fo_list
+from india_core.market import resolve_flat_by
+
 # The shipped config.example.json. Missing keys fall back to these.
 DEFAULTS = {
     "budget": None,
@@ -85,23 +106,11 @@ FRESH_MINUTES = 15
 ORDER_TAG = "indiabudget"          # Kite: alphanumeric, max 20 characters
 GTT_LIMIT_BELOW_PCT = 1.0          # CNC GTT stop leg: limit this far under the trigger so it can fill
 SETUP_WORDS = {"orb": "opening-range breakout", "flag": "flag", "bounce": "oversold bounce"}
-IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
-
-
 class SizeError(Exception):
     pass
 
 
 # ---------------------------------------------------------------- time (IST is UTC+05:30, no DST)
-
-def to_ist(utc):
-    """naive UTC -> naive IST wall clock."""
-    return utc.replace(tzinfo=None) + datetime.timedelta(hours=5, minutes=30)
-
-
-def ist_to_utc(local):
-    return local.replace(tzinfo=None) - datetime.timedelta(hours=5, minutes=30)
-
 
 def parse_now(text):
     """ISO time -> naive UTC. A time without an offset is taken as IST."""
@@ -140,88 +149,8 @@ def utc_iso(now_utc=None):
 # trading ends at 15:15 and Zerodha squares off MIS at 15:12 (non-CAS: 15:30 and 15:25; ₹50 + GST an order).
 # Unknown CAS status uses the stricter CAS rules. Same block in india-budget, india-risk and india-broker.
 
-CAS_START = datetime.date(2026, 8, 3)
 SOURCE_WORDS = {"broker": "broker, live", "broker-candles": "broker candles", "yahoo": "Yahoo, free, can lag",
                 "plan": "the plan", "manual": "typed in", "limit": "the limit price"}
-
-
-def session_rules(cas, day):
-    """Session times for one symbol on one day. cas: True / False / None (unknown -> strict)."""
-    if isinstance(day, str):
-        day = datetime.date.fromisoformat(day[:10])
-    strict = cas is not False and day >= CAS_START
-    return {
-        "open": "09:15",
-        "close": "15:15" if strict else "15:30",        # end of continuous trading
-        "square_off": "15:12" if strict else "15:25",   # Zerodha MIS auto square-off
-        "flat_by_default": "15:00" if strict else "15:10",
-        "no_entries_after_default": "14:45",
-        "bars_5m": 72 if strict else 75,
-        "cas": cas, "label": "CAS stock (F&O): continuous trading ends 15:15, Zerodha squares off MIS at 15:12"
-                             if strict else "non-CAS stock: trades to 15:30, Zerodha squares off MIS at 15:25",
-    }
-
-
-def load_fo_list(path):
-    """trader-in/fo_list.txt (one symbol a line, first line '# fetched YYYY-MM-DD') or NSE's fo_mktlots.csv
-    -> (set of CAS symbols, fetched date or None). Index rows (UNDERLYING starting with NIFTY) are skipped."""
-    if not path or not os.path.exists(path):
-        return None, None
-    syms, fetched = set(), None
-    with open(path, encoding="utf-8", errors="replace") as fh:
-        lines = fh.read().splitlines()
-    if path.lower().endswith(".csv") or (lines and "," in lines[0]):
-        for line in lines:
-            cells = [c.strip() for c in line.split(",")]
-            if len(cells) < 2 or not cells[1] or cells[1].upper() == "SYMBOL":
-                continue
-            if cells[0].upper().startswith("NIFTY") or cells[0].upper() == "UNDERLYING":
-                continue
-            syms.add(cells[1].upper())
-        m = re.search(r"(\d{4}-\d{2}-\d{2})", os.path.basename(path))
-        fetched = m.group(1) if m else None
-    else:
-        for line in lines:
-            line = line.strip()
-            if line.startswith("#"):
-                m = re.search(r"(\d{4}-\d{2}-\d{2})", line)
-                if m and not fetched:
-                    fetched = m.group(1)
-            elif line:
-                syms.add(line.upper())
-    return syms, fetched
-
-
-def cas_status(sym, plan=None, cfg=None, fo=None, flag=None):
-    """(True / False / None, where it came from) for a symbol. Order: --cas, the plan, the config lists,
-    the F&O list; else None (unknown -> the strict rules)."""
-    sym = str(sym or "").upper()
-    if flag in ("yes", "no"):
-        return flag == "yes", "--cas %s" % flag
-    if isinstance(plan, dict) and isinstance(plan.get("cas"), bool):
-        return plan["cas"], "the plan"
-    cfg = cfg or {}
-    if sym in {str(s).upper() for s in cfg.get("non_cas_symbols") or []}:
-        return False, "non_cas_symbols in the config"
-    if sym in {str(s).upper() for s in cfg.get("cas_symbols_extra") or []}:
-        return True, "cas_symbols_extra in the config"
-    if fo is not None:
-        return sym in fo, "the NSE F&O list"
-    return None, "unknown (no F&O list): the stricter CAS rules apply"
-
-
-def resolve_flat_by(value, rules):
-    """(HH:MM, warning or None). "auto" or empty -> the symbol's flat_by_default; a time at or after the
-    square-off is clamped to the default."""
-    v = str(value or "auto").strip()
-    if v.lower() == "auto":
-        return rules["flat_by_default"], None
-    if not re.match(r"^([01]\d|2[0-3]):[0-5]\d$", v):
-        return rules["flat_by_default"], "flat_by %r is not HH:MM: using %s" % (value, rules["flat_by_default"])
-    if v >= rules["square_off"]:
-        return rules["flat_by_default"], ("flat_by %s is at or after Zerodha's %s MIS square-off for this stock: "
-                                          "using %s" % (v, rules["square_off"], rules["flat_by_default"]))
-    return v, None
 
 
 def _broker_key(key):
@@ -301,51 +230,6 @@ def load_broker_instrument(path):
 
 # ---------------------------------------------------------------- ticks, charges, money (shared table)
 
-def tick_size(price):
-    """NSE tick size by price band (from Apr 15 2025; NSE reviews it monthly)."""
-    if price < 250:
-        return 0.01
-    if price < 1000:
-        return 0.05
-    if price < 5000:
-        return 0.10
-    if price < 10000:
-        return 0.50
-    if price < 20000:
-        return 1.00
-    return 5.00
-
-
-def round_to_tick(price, mode="nearest", tick=None):
-    """Round to the stock's tick: 'down', 'up' or 'nearest'. Works in paise so 1215.35 stays exact.
-    tick: the broker's tick_size for the stock (an instrument lookup, e.g. Kite's search_instruments) wins over the table."""
-    t = int(round((tick or tick_size(price)) * 100))
-    p = round(price * 100, 4)
-    n = p / t
-    k = math.floor(n + 1e-9) if mode == "down" else math.ceil(n - 1e-9) if mode == "up" else math.floor(n + 0.5)
-    return round(k * t / 100.0, 2)
-
-
-def charges(buy_value, sell_value, product="MIS", exchange="NSE"):
-    """Indian equity round-trip charges in rupees, Zerodha's list as of 2026-10: check your broker's
-    charge list. Brokerage: intraday min(20, 0.03 %) per executed order, delivery 0. STT: intraday
-    0.025 % on the sell, delivery 0.1 % on both. Exchange: NSE 0.00297 %, BSE 0.00375 % of turnover.
-    SEBI: Rs 10 a crore. Stamp duty on the buy: intraday 0.003 %, delivery 0.015 %. GST 18 % on
-    brokerage + exchange + SEBI."""
-    intraday = str(product).upper() != "CNC"
-    turnover = buy_value + sell_value
-    brokerage = sum(min(20.0, 0.0003 * v) for v in (buy_value, sell_value) if v > 0) if intraday else 0.0
-    stt = 0.00025 * sell_value if intraday else 0.001 * turnover
-    exch = (0.0000375 if str(exchange).upper() == "BSE" else 0.0000297) * turnover
-    sebi = 0.000001 * turnover
-    stamp = (0.00003 if intraday else 0.00015) * buy_value
-    gst = 0.18 * (brokerage + exch + sebi)
-    parts = {"brokerage": brokerage, "stt": stt, "exchange": exch, "sebi": sebi, "stamp": stamp, "gst": gst}
-    out = {k: round(v, 2) for k, v in parts.items()}
-    out["total"] = round(sum(parts.values()), 2)
-    return out
-
-
 def inr(x):
     """Rupees with Indian digit grouping: 123456.78 -> '₹1,23,456.78'."""
     x = float(x)
@@ -395,10 +279,12 @@ def read_json(path, what):
         raise SizeError("%s is not valid JSON: %s" % (path, e))
 
 
-def load_config(path):
+def load_config(path, lane=None):
     cfg = dict(DEFAULTS)
-    if path and os.path.exists(path):
-        cfg.update(read_json(path, "config"))
+    try:
+        cfg.update(read_trading_config(path, lane=lane))
+    except ValueError as exc:
+        raise SizeError(str(exc)) from exc
     return cfg
 
 
@@ -463,28 +349,28 @@ def shares_for(inr_amount, per_share):
     return u // p
 
 
-def loss_at_stop(qty, entry, stop, product="MIS", exchange="NSE"):
+def loss_at_stop(qty, entry, stop, product="MIS", exchange="NSE", *, day=None):
     """(rupees lost if the stop fills exactly at the stop, the charges dict). Charges: buy at the
     entry, sell at the stop."""
     if qty <= 0:
-        return 0.0, charges(0, 0, product, exchange)
-    ch = charges(qty * entry, qty * stop, product, exchange)
+        return 0.0, charges(0, 0, product, exchange, day=day)
+    ch = charges(qty * entry, qty * stop, product, exchange, day=day)
     return round(qty * (paise(entry) - paise(stop)) / 100.0 + ch["total"], 2), ch
 
 
-def max_loss_shares(cap, entry, stop, product="MIS", exchange="NSE"):
+def max_loss_shares(cap, entry, stop, product="MIS", exchange="NSE", *, day=None):
     """The most whole shares whose loss at the stop, charges included, fits in cap."""
     risk = (paise(entry) - paise(stop)) / 100.0
     if cap is None or cap <= 0 or risk <= 0:
         return 0
     n = int(math.floor(cap / risk + EPS))
-    while n > 0 and loss_at_stop(n, entry, stop, product, exchange)[0] > cap + 0.005:
+    while n > 0 and loss_at_stop(n, entry, stop, product, exchange, day=day)[0] > cap + 0.005:
         n -= 1
     return n
 
 
 def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=None, price_source="yahoo",
-               fo=None, cas_flag=None, broker_inst=None):
+               fo=None, cas_flag=None, broker_inst=None, *, max_qty=None):
     """Pure function: one plan + your rules -> the sizing (a dict). qty may be 0.
 
     limit  the limit price for a LIMIT order (None = MARKET)
@@ -533,7 +419,9 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
         raise SizeError("cash_buffer_pct must be between 0 and 100")
     warns = []
     cas, cas_from = cas_status(sym, plan, c, fo, cas_flag)
-    rules = session_rules(cas, str(plan.get("date") or today or datetime.date.today().isoformat()))
+    day = plan.get("date") or today or to_ist(parse_now(None)).date()
+    rules = session_rules(cas, day)
+    versions = rule_versions(day)
     if cas is None:
         warns.append("CAS status of %s unknown (no F&O list): using the stricter CAS rules, Zerodha square-off "
                      "%s" % (sym, rules["square_off"]))
@@ -543,12 +431,12 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
     btick = (broker_inst or {}).get("tick") or None
 
     if limit is not None:
-        ref, ref_from = round_to_tick(limit, "nearest", btick), "limit"
-    elif price is not None and round_to_tick(price, "nearest", btick) > round_to_tick(entry_plan, "nearest", btick):
-        ref, ref_from = round_to_tick(price, "nearest", btick), "price"
+        ref, ref_from = round_to_tick(limit, "nearest", btick, day=day), "limit"
+    elif price is not None and round_to_tick(price, "nearest", btick, day=day) > round_to_tick(entry_plan, "nearest", btick, day=day):
+        ref, ref_from = round_to_tick(price, "nearest", btick, day=day), "price"
     else:
-        ref, ref_from = round_to_tick(entry_plan, "nearest", btick), "plan"
-    stop, target = round_to_tick(stop, "down", btick), round_to_tick(target, "down", btick)
+        ref, ref_from = round_to_tick(entry_plan, "nearest", btick, day=day), "plan"
+    stop, target = round_to_tick(stop, "down", btick, day=day), round_to_tick(target, "down", btick, day=day)
     if stop >= ref:
         raise SizeError("the stop %s is not below the entry %s; a long trade needs its stop underneath"
                         % (_p(stop), _p(ref)))
@@ -568,10 +456,20 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
     available = max(round(available, 2), 0.0)
 
     limits = []
+    sizing_policy = str(c.get("sizing_policy") or "fixed_risk").strip().lower()
+    if c.get("allow_full_kelly") or sizing_policy in ("full_kelly", "kelly"):
+        raise SizeError("sizing policy: full Kelly sizing is forbidden (REQ-EDGE-12); use fixed rupee risk")
     max_loss = _f(c.get("max_loss_per_trade_inr"))
+    recent_losses = int(c.get("recent_losses") or 0)
+    if max_loss and recent_losses > 0 and c.get("base_max_loss_per_trade_inr") is not None:
+        base_ml = _f(c.get("base_max_loss_per_trade_inr"))
+        if base_ml and max_loss > base_ml:
+            max_loss = base_ml
+            warns.append("size clamped to base_max_loss_per_trade_inr %s during losing streak (%d losses)"
+                         % (money(base_ml), recent_losses))
     if max_loss:
-        n = max_loss_shares(max_loss, ref, stop, product, exchange)
-        at_n = loss_at_stop(n, ref, stop, product, exchange)[0]
+        n = max_loss_shares(max_loss, ref, stop, product, exchange, day=day)
+        at_n = loss_at_stop(n, ref, stop, product, exchange, day=day)[0]
         limits.append({"name": "max loss", "inr": max_loss, "per": risk, "shares": n,
                        "how": "%s max loss, %s risk a share + charges (%d -> %s)"
                               % (money(max_loss), _p(risk), n, money(at_n))})
@@ -586,17 +484,21 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
                        "how": "%s / %s" % (money(max_order), _p(ref))})
     limits.append({"name": "cash", "inr": available, "per": ref, "shares": shares_for(available, ref),
                    "how": "%s = %s / %s" % (cash_note, money(available), _p(ref))})
+    if max_qty is not None:
+        if type(max_qty) is not int or max_qty < 0:
+            raise SizeError("allocation cap must be a non-negative whole share quantity")
+        limits.append({"name": "allocation cap", "shares": max_qty, "how": "%d shares allocated" % max_qty})
 
     qty = max(0, min(l["shares"] for l in limits))
     bound = [l["name"] for l in limits if l["shares"] == qty]
     for l in limits:
         l["binds"] = l["name"] == bound[0]
     cost = round(qty * ref, 2)
-    loss, ch = loss_at_stop(qty, ref, stop, product, exchange)
+    loss, ch = loss_at_stop(qty, ref, stop, product, exchange, day=day)
     refusal = None
     if qty == 0:
         if bound[0] == "max loss":
-            one = loss_at_stop(1, ref, stop, product, exchange)[0]
+            one = loss_at_stop(1, ref, stop, product, exchange, day=day)[0]
             refusal = ("one share loses %s at the stop (entry %s minus stop %s, plus charges), more than your "
                        "%s max loss per trade. No order. Skip this trade, or plan a closer stop with india-exit."
                        % (money(one), _p(ref), _p(stop), money(max_loss)))
@@ -614,16 +516,23 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
     elif cost < float(c.get("min_order_inr") or 0) - 0.005:
         refusal = ("%d share%s of %s is %s, under your %s minimum order. No order."
                    % (qty, "" if qty == 1 else "s", sym, money(cost), money(c["min_order_inr"])))
+    elif _f(c.get("max_cost_share_pct")) is not None and qty > 0:
+        planned_risk = round(qty * risk_c / 100.0, 2)
+        slip_est = float(c.get("expected_slippage_inr") or 0.0)
+        share_pct = (100.0 * (ch["total"] + slip_est) / planned_risk) if planned_risk > 0 else 100.0
+        if share_pct > _f(c["max_cost_share_pct"]) + 1e-9:
+            refusal = ("cost share %.2f%% (%s charges + slippage / %s planned risk) exceeds your %s%% limit. No order."
+                       % (share_pct, money(ch["total"] + slip_est), money(planned_risk), _num(c["max_cost_share_pct"])))
     return {
         "symbol": sym, "exchange": exchange, "product": product, "side": "buy",
         "setup": plan.get("setup", ""), "date": plan.get("date"),
-        "entry_time": plan.get("entry_time", ""), "entry_plan": round_to_tick(entry_plan),
+        "entry_time": plan.get("entry_time", ""), "entry_plan": round_to_tick(entry_plan, day=day),
         "entry": ref, "entry_from": ref_from, "price_source": price_source if ref_from == "price" else ref_from,
-        "stop": stop, "target": target, "tick": btick or tick_size(ref),
+        "stop": stop, "target": target, "tick": btick or tick_size(ref, day=day),
         "tick_from": "broker instrument" if btick else "NSE tick table",
         "circuit": ({"lower": broker_inst.get("lower"), "upper": broker_inst.get("upper"), "source": "broker instrument"}
                     if broker_inst and broker_inst.get("upper") else None),
-        "cas": cas, "cas_from": cas_from, "session": rules, "warnings": warns,
+        "cas": cas, "cas_from": cas_from, "session": rules, "rule_versions": versions, "warnings": warns,
         "risk_per_share": risk, "reward_risk": round(reward_c / float(risk_c), 2),
         "stop_label": plan.get("stop_label", ""), "target_label": plan.get("target_label", ""),
         "budget": budget, "cash_buffer_pct": buf_pct, "cash_buffer": cash_buffer, "cash_available": available,
@@ -634,7 +543,7 @@ def size_trade(plan, cfg, budget=None, limit=None, price=None, cash=None, today=
     }
 
 
-def exit_plan(sym, exchange, product, qty, stop, target, tag=ORDER_TAG):
+def exit_plan(sym, exchange, product, qty, stop, target, tag=ORDER_TAG, *, day=None):
     """The exit legs india-broker places AFTER the entry fills.
 
     MIS: a SL-M SELL (stop) and a LIMIT SELL (target), two place_order calls; when one fills the other
@@ -642,7 +551,7 @@ def exit_plan(sym, exchange, product, qty, stop, target, tag=ORDER_TAG):
     CNC: one place_gtt_order two-leg (OCO) SELL: upper = target, lower = stop. A GTT places a LIMIT
          order when triggered, so the stop leg's limit sits 1% under the trigger to give it room to fill."""
     if product == "CNC":
-        lower_limit = round_to_tick(stop * (1 - GTT_LIMIT_BELOW_PCT / 100.0), "down")
+        lower_limit = round_to_tick(stop * (1 - GTT_LIMIT_BELOW_PCT / 100.0), "down", day=day)
         return {"kind": "gtt-oco",
                 "when": "after the entry fills (CNC): one GTT, two legs, whichever triggers first cancels the other",
                 "gtt": {"exchange": exchange, "tradingsymbol": sym, "last_price": None,
@@ -671,18 +580,20 @@ def entry_order(s):
     setup = SETUP_WORDS.get(s["setup"], s["setup"] or "day trade")
     bound = {"max loss": "%s max loss per trade" % money(s["max_loss_per_trade_inr"] or 0),
              "position cap": "position cap", "max order": "max order",
-             "cash": "cash after the buffer"}[s["bound_by"]]
+             "cash": "cash after the buffer", "allocation cap": "allocation cap"}[s["bound_by"]]
     why = ("%s on %s: %d shares, bound by your %s (%d x %s + %s charges = %s at the stop)"
            % (setup, s["symbol"], s["qty"], bound, s["qty"], _p(s["risk_per_share"]),
               money(s["charges"]["total"]), money(s["max_loss"])))
-    o["exit_plan"] = exit_plan(s["symbol"], s["exchange"], s["product"], int(s["qty"]), s["stop"], s["target"])
+    o["exit_plan"] = exit_plan(s["symbol"], s["exchange"], s["product"], int(s["qty"]), s["stop"], s["target"],
+                              day=s["date"])
     o["why"] = why
     o["plan"] = {"symbol": s["symbol"], "exchange": s["exchange"], "currency": "INR", "tick": s["tick"],
                  "entry": s["entry"], "stop": s["stop"], "target": s["target"],
                  "risk_per_share": s["risk_per_share"], "charges": s["charges"]["total"],
                  "max_loss": s["max_loss"], "setup": s["setup"], "date": s["date"],
                  "entry_time": s["entry_time"], "flat_by": s["flat_by"], "cas": s["cas"],
-                 "square_off": s["session"]["square_off"], "session_close": s["session"]["close"]}
+                 "square_off": s["session"]["square_off"], "session_close": s["session"]["close"],
+                 "rule_versions": s.get("rule_versions")}
     return o
 
 
@@ -709,6 +620,8 @@ def plan_report(s, order, notes=()):
         lines.append("  %-13s %-62s %4d shares%s" % (l["name"], l["how"], l["shares"],
                                                       "  <- binds" if l["binds"] else ""))
     lines.append("")
+    if s.get("rule_versions"):
+        lines.append("Rule versions: " + format_rule_versions(s["rule_versions"]))
     if order is None:
         lines.append("No order: " + s["refusal"])
         lines.append("Education and tooling, not financial advice.")
@@ -716,7 +629,7 @@ def plan_report(s, order, notes=()):
     ch = s["charges"]
     lines.append("Size: %d shares of %s = %s at %s." % (s["qty"], s["symbol"], money(s["cost"]), _p(s["entry"])))
     lines.append("Charges for the round trip at the stop: %s (brokerage %s, STT %s, exchange %s, SEBI %s, "
-                 "stamp %s, GST %s; Zerodha's list as of 2026-10, check yours)."
+                 "stamp %s, GST %s)."
                  % (money(ch["total"]), money(ch["brokerage"]), money(ch["stt"]), money(ch["exchange"]),
                     money(ch["sebi"]), money(ch["stamp"]), money(ch["gst"])))
     lines.append("Max loss at the stop: %d x %s = %s + %s charges = %s."
@@ -965,6 +878,8 @@ def report(result, orders, source=""):
     for o in orders:
         lines.append("  BUY %d %s:%s, MARKET, CNC, DAY" % (o["quantity"], o["exchange"], o["tradingsymbol"]))
     lines.append("")
+    if r.get("rule_versions"):
+        lines.append("Rule versions: " + format_rule_versions(r["rule_versions"]))
     lines.append("These buys have no stop. india-risk blocks them while \"require_stop\" is true.")
     lines.append("Next: india-risk checks every order, then india-broker asks you yes or no for each one.")
     lines.append("Education and tooling, not financial advice.")
@@ -974,26 +889,37 @@ def report(result, orders, source=""):
 # ---------------------------------------------------------------- orders file
 
 def write_orders(path, orders, cfg, source="", now_utc=None):
-    d = os.path.dirname(path)
-    if d:
-        os.makedirs(d, exist_ok=True)
+    now_utc = now_utc or parse_now(None)
+    day = to_ist(now_utc).date().isoformat()
+    created_at = utc_iso(now_utc)
+    stamped = ensure_order_intent_ids(orders, day)
+    first_plan = (stamped[0].get("plan") or {}) if stamped and isinstance(stamped[0], dict) else {}
     doc = {
         "created_by": "india-budget",
-        "created_at": utc_iso(now_utc),
+        "created_at": created_at,
+        "rule_versions": rule_versions(to_ist(now_utc).date()),
         "status": "proposed",
-        "paper": bool(cfg.get("paper", True)),
+        "paper": paper_mode(cfg),
+        "executable": False,
         "broker": cfg.get("broker", "zerodha"),
         "currency": "INR",
         "note": ("Proposals only. Nothing is placed until india-risk passes each order "
                  "and you say yes to it in the chat."),
         "source": source,
-        "orders": orders,
+        "provenance": make_provenance(
+            source=first_plan.get("entry_source") or source or "plan",
+            exchange=(stamped[0].get("exchange") if stamped else None) or cfg.get("exchange", "NSE"),
+            symbol=(stamped[0].get("tradingsymbol") if stamped else None) or "BATCH",
+            instrument_token=first_plan.get("token") or ((stamped[0].get("tradingsymbol") if stamped else None) or "BATCH"),
+            exchange_timestamp=first_plan.get("entry_time") or created_at,
+            retrieval_timestamp=created_at,
+            timezone="Asia/Kolkata",
+            interval=first_plan.get("interval") or "5m",
+            adjustment_status="unadjusted",
+        ),
+        "orders": stamped,
     }
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(doc, fh, indent=2, ensure_ascii=False)
-        fh.write("\n")
-    os.replace(tmp, path)
+    atomic_write_json(path, doc)
 
 
 # ---------------------------------------------------------------- main
@@ -1020,7 +946,7 @@ def run_plan(a, cfg):
     except ValueError as e:
         raise SizeError(str(e))
     krow = broker_lookup(broker, sym, ex) if sym else None
-    ppath = a.prices or ("trader-in/prices.json" if os.path.exists("trader-in/prices.json") else None)
+    ppath = a.prices or (work_path("prices.json") if os.path.exists(work_path("prices.json")) else None)
     entry_p = _f((plan or {}).get("entry")) or 0
     if krow and limit is None:
         price, price_source = krow["price"], ("broker" if a.broker_ltp else "manual")
@@ -1087,11 +1013,13 @@ def run_weights(a, cfg):
         rows = parse_weights(data)
         if isinstance(data, dict):
             source = data.get("source", "")
-    prices = load_prices(a.prices or ("trader-in/prices.json" if os.path.exists("trader-in/prices.json") else None))
+    prices = load_prices(a.prices or (work_path("prices.json") if os.path.exists(work_path("prices.json")) else None))
     result = size(rows, cfg, a.budget, prices, a.top)
+    now = parse_now(a.now)
+    result["rule_versions"] = rule_versions(to_ist(now).date())
     orders = orders_from(result, cfg.get("exchange", "NSE"), source)
     if a.write:
-        write_orders(a.write, orders, cfg, source, parse_now(a.now))
+        write_orders(a.write, orders, cfg, source, now)
     if a.json:
         print(json.dumps({"result": result, "orders": orders}, indent=2, ensure_ascii=False))
     else:
@@ -1103,23 +1031,24 @@ def run_weights(a, cfg):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Size a day trade to your budget and max loss (india-budget).")
-    ap.add_argument("--plan", default="trader-in/plan.json", help="the trade plan (default trader-in/plan.json)")
-    ap.add_argument("--config", default="trader-in/config.json", help="rules (default trader-in/config.json)")
+    ap.add_argument("--plan", default=work_path("plan.json"), help="the trade plan (default trader-in/plan.json)")
+    ap.add_argument("--config", default=work_path("config.json"), help="rules (default trader-in/config.json)")
+    ap.add_argument("--lane", choices=["paper", "live"], help="select config.paper.json or config.live.json")
     ap.add_argument("--budget", type=float, help="override the budget in the config (rupees)")
     ap.add_argument("--limit", nargs="?", const="plan", metavar="PRICE",
                     help="a LIMIT order instead of MARKET, at the plan's entry or at PRICE")
     ap.add_argument("--prices", help="prices JSON (default trader-in/prices.json if it exists)")
-    ap.add_argument("--portfolio", default="trader-in/portfolio.json",
+    ap.add_argument("--portfolio", default=work_path("portfolio.json"),
                     help="your account; its cash caps the size if it exists")
     ap.add_argument("--broker-ltp", metavar="FILE", help="a saved broker LTP/quote answer, e.g. Kite's get_ltp: the fresh price")
     ap.add_argument("--price", action="append", metavar="SYM=PRICE", help="a price Claude just got from the broker's get_ltp")
     ap.add_argument("--broker-instrument", metavar="FILE",
                     help="a saved broker instrument-lookup answer, e.g. Kite's search_instruments: today's tick and circuit limits")
-    ap.add_argument("--fo-list", default="trader-in/fo_list.txt",
+    ap.add_argument("--fo-list", default=work_path("fo_list.txt"),
                     help="NSE F&O symbols (CAS stocks): trader-in/fo_list.txt or fo_mktlots.csv")
     ap.add_argument("--cas", choices=["yes", "no"], help="override: is this a closing-auction (F&O) stock?")
     ap.add_argument("--now", help="pretend it is this IST time, e.g. \"2026-10-19 09:50\"")
-    ap.add_argument("--write", nargs="?", const="trader-in/orders.json", metavar="PATH",
+    ap.add_argument("--write", nargs="?", const=work_path("orders.json"), metavar="PATH",
                     help="write the proposed order (default trader-in/orders.json)")
     ap.add_argument("--json", action="store_true", help="print JSON instead of the report")
     g = ap.add_argument_group("weights mode (split a budget across a list)")
@@ -1128,7 +1057,7 @@ def main(argv=None):
     g.add_argument("--top", type=int, help="keep only the N biggest weights")
     a = ap.parse_args(argv)
     try:
-        cfg = load_config(a.config)
+        cfg = load_config(a.config, lane=a.lane)
         if a.weights or a.targets:
             return run_weights(a, cfg)
         if a.top:
@@ -1140,4 +1069,10 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    # The output carries the rupee sign: a Windows console (cp1252) cannot print it, so write UTF-8.
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
     sys.exit(main())

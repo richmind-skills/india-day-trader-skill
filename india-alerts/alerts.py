@@ -77,6 +77,27 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+# The shared package is a sibling of the skill folders.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+from india_core.market import (  # noqa: E402
+    CAS_START,
+    IST,
+    PREOPEN_NEW as NEW_PRE_OPEN,
+    format_rule_versions,
+    guard_stop_update,
+    ist_to_utc,
+    round_quote as round_to_tick,
+    rule_versions,
+    session_rules,
+    tick_size,
+    to_ist,
+)
+from india_core.paths import work_path  # noqa: E402
+from india_core.provenance import make_provenance  # noqa: E402
+from india_core.state import atomic_write_json, locked_file  # noqa: E402
+from india_core.calendar import MUHURAT_2026, NSE_HOLIDAYS_2026, parse_holidays, trading_day as regular_trading_day
+from india_core.fo import FO_LIST_URL, cas_status as shared_cas_status, parse_fo_list, read_fo_list, write_fo_list
+
 UA = "Mozilla/5.0 (compatible; india-day-trader-skill/1.0; +https://github.com/)"
 BROWSER_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
               "(KHTML, like Gecko) Chrome/130 Safari/537.36")
@@ -88,33 +109,8 @@ NSE_COOKIE_PAGES = ("https://www.nseindia.com/companies-listing/corporate-filing
 NSE_HOLIDAY_API = "https://www.nseindia.com/api/holiday-master?type=trading"
 SEC_LIST_URL = "https://nsearchives.nseindia.com/content/equities/sec_list.csv"
 HHMM = re.compile(r"^([01]?\d|2[0-3]):([0-5]\d)$")
-IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))   # fixed, no daylight saving
-
 # NSE trading holidays, Capital Market segment, from the NSE holiday API (read 2026-10-23).
 # Weekend dates in the list are harmless.
-NSE_HOLIDAYS_2026 = {
-    "2026-01-15": "Municipal Corporation Election - Maharashtra",
-    "2026-01-26": "Republic Day",
-    "2026-02-15": "Mahashivratri",
-    "2026-03-03": "Holi",
-    "2026-03-21": "Id-Ul-Fitr (Ramadan Eid)",
-    "2026-03-26": "Shri Ram Navami",
-    "2026-03-31": "Shri Mahavir Jayanti",
-    "2026-04-03": "Good Friday",
-    "2026-04-14": "Dr. Baba Saheb Ambedkar Jayanti",
-    "2026-05-01": "Maharashtra Day",
-    "2026-05-28": "Bakri Id",
-    "2026-06-26": "Muharram",
-    "2026-08-15": "Independence Day",
-    "2026-09-14": "Ganesh Chaturthi",
-    "2026-10-02": "Mahatma Gandhi Jayanti",
-    "2026-10-20": "Dussehra",
-    "2026-11-08": "Diwali Laxmi Pujan",
-    "2026-11-10": "Diwali-Balipratipada",
-    "2026-11-24": "Prakash Gurpurb Sri Guru Nanak Dev",
-    "2026-12-25": "Christmas",
-}
-MUHURAT_2026 = {"2026-11-08": "Diwali Laxmi Pujan"}
 PRE_OPEN = datetime.time(9, 0)
 PRE_OPEN_END = datetime.time(9, 8)      # order entry 09:00-09:07, matching to 09:08
 OPEN = datetime.time(9, 15)
@@ -146,44 +142,7 @@ def inr(x):
     return ("-" if neg else "") + "₹" + whole + "." + frac
 
 
-def tick_size(price):
-    """NSE tick size by price (from Apr 15 2025, reviewed monthly by NSE)."""
-    p = float(price)
-    if p < 250:
-        return 0.01
-    if p < 1000:
-        return 0.05
-    if p < 5000:
-        return 0.10
-    if p < 10000:
-        return 0.50
-    if p < 20000:
-        return 1.00
-    return 5.00
-
-
-def round_to_tick(price, mode="nearest", tick=None):
-    t = tick or tick_size(price)
-    n = float(price) / t
-    if mode == "down":
-        n = math.floor(n + 1e-6)
-    elif mode == "up":
-        n = math.ceil(n - 1e-6)
-    else:
-        n = round(n)
-    return round(n * t, 2)
-
-
 # ---------------------------------------------------------------- time
-
-def to_ist(utc):
-    """Naive UTC -> naive IST."""
-    return utc.replace(tzinfo=None) + datetime.timedelta(hours=5, minutes=30)
-
-
-def ist_to_utc(local):
-    return local.replace(tzinfo=None) - datetime.timedelta(hours=5, minutes=30)
-
 
 def parse_now(text):
     """ISO time -> naive UTC. A time without an offset is taken as IST."""
@@ -217,16 +176,11 @@ def parse_nse_holidays(doc, source="NSE holiday API"):
     if not isinstance(rows, list) or not rows:
         raise AlertError("the NSE holiday list has no CM (equity) segment")
     hol, years, muhurat = dict(FALLBACK.holidays), set(FALLBACK.years), dict(FALLBACK.muhurat)
-    for r in rows:
-        try:
-            d = datetime.datetime.strptime(str(r.get("tradingDate")), "%d-%b-%Y").date()
-        except (ValueError, TypeError):
-            continue
-        name = str(r.get("description") or "holiday").strip()
+    for day, name in parse_holidays(doc, default_name="holiday").items():
         if "laxmi pujan" in name.lower() or "muhurat" in name.lower():
-            muhurat[d.isoformat()] = name.rstrip("*").strip()
-        hol[d.isoformat()] = name.rstrip("*").strip()
-        years.add(d.year)
+            muhurat[day] = name
+        hol[day] = name
+        years.add(int(day[:4]))
     return Calendar(hol, years, source, muhurat)
 
 
@@ -296,56 +250,16 @@ def load_calendar(cache=None, offline=None, refresh=False, now_utc=None):
 
 
 def trading_day(d, cal=FALLBACK):
-    """(is_trading_day, reason). Weekends and the NSE holiday list."""
-    if d.weekday() >= 5:
-        return False, "weekend"
-    name = cal.holidays.get(d.isoformat())
-    if name:
-        return False, "NSE holiday: " + name
-    return True, ""
-
-
-CAS_START = datetime.date(2026, 8, 3)       # NSE closing auction session for F&O stocks
-NEW_PRE_OPEN = datetime.date(2026, 9, 7)    # the 09:00-09:10 / matching 09:10-09:12 pre-open
-FO_LIST_URL = "https://nsearchives.nseindia.com/content/fo/fo_mktlots.csv"
-
-
-def session_rules(cas, day):
-    """cas: True / False / None (unknown -> the stricter CAS rules). Same function in every script."""
-    strict = cas is not False and day >= CAS_START
-    return {
-        "open": "09:15",
-        "close": "15:15" if strict else "15:30",        # end of continuous trading
-        "square_off": "15:12" if strict else "15:25",   # Zerodha MIS auto square-off
-        "flat_by_default": "15:00" if strict else "15:10",
-        "no_entries_after_default": "14:45",
-        "bars_5m": 72 if strict else 75,
-        "cas": cas, "label": "CAS stock (F&O): continuous trading ends 15:15, Zerodha squares off MIS at 15:12" if strict
-                 else "non-CAS stock: trades to 15:30, Zerodha squares off MIS at 15:25",
-    }
+    return regular_trading_day(d, cal.holidays)
 
 
 def parse_fo_mktlots(text):
-    """NSE fo_mktlots.csv -> the set of F&O stock symbols (index rows, UNDERLYING "NIFTY...", skipped)."""
-    out = set()
-    for i, row in enumerate(csv.reader(io.StringIO(text.lstrip("\ufeff")))):
-        if len(row) < 2 or i == 0 and row[0].strip().upper() == "UNDERLYING":
-            continue
-        und, sym = row[0].strip().upper(), row[1].strip().upper()
-        if not sym or sym == "SYMBOL" or und.startswith("NIFTY"):
-            continue
-        out.add(sym)
-    return out
+    return parse_fo_list(text, csv_format=True)
 
 
 def load_cas_list(offline=None, cache=None, now_utc=None, refresh=False):
     """(set of CAS symbols or None if unknown, source). Offline: DIR/fo_mktlots.csv or DIR/fo_list.txt.
     Online: trader-in/fo_list.txt if under 7 days old, else nsearchives (browser UA, then ours)."""
-    def read_list(path):
-        with open(path, encoding="utf-8") as fh:
-            lines = [x.strip() for x in fh if x.strip()]
-        fetched = lines[0][len("# fetched"):].strip() if lines and lines[0].startswith("# fetched") else ""
-        return {x.upper() for x in lines if not x.startswith("#")}, fetched
     if offline:
         p = os.path.join(offline, "fo_mktlots.csv")
         if os.path.exists(p):
@@ -353,16 +267,17 @@ def load_cas_list(offline=None, cache=None, now_utc=None, refresh=False):
                 return parse_fo_mktlots(fh.read()), "NSE fo_mktlots.csv (offline file)"
         p = os.path.join(offline, "fo_list.txt")
         if os.path.exists(p):
-            return read_list(p)[0], "fo_list.txt (offline file)"
+            return read_fo_list(p)[0], "fo_list.txt (offline file)"
         return None, ""
     now_utc = now_utc or parse_now(None)
     old = None
     if cache and os.path.exists(cache):
         try:
-            syms, fetched = read_list(cache)
-            old = (syms, "NSE F&O list (cached %s)" % fetched)
-            age = to_ist(now_utc).date() - datetime.date.fromisoformat(fetched)
-            if not refresh and age.days < CACHE_DAYS:
+            syms, fetched = read_fo_list(cache)
+            if syms:
+                old = (syms, "NSE F&O list (cached %s)" % (fetched or "undated"))
+            age = to_ist(now_utc).date() - datetime.date.fromisoformat(fetched) if fetched else None
+            if old and not refresh and age is not None and age.days < CACHE_DAYS:
                 return old
         except (ValueError, OSError):
             pass
@@ -378,28 +293,12 @@ def load_cas_list(offline=None, cache=None, now_utc=None, refresh=False):
     except AlertError:
         return old if old else (None, "")
     if cache:
-        d = os.path.dirname(cache)
-        if d:
-            os.makedirs(d, exist_ok=True)
-        with open(cache, "w", encoding="utf-8") as fh:
-            fh.write("# fetched %s\n" % to_ist(now_utc).date().isoformat())
-            fh.write("\n".join(sorted(syms)) + "\n")
+        write_fo_list(cache, syms, to_ist(now_utc).date())
     return syms, "NSE F&O list (live)"
 
 
 def cas_status(sym, cas_list, cfg=None, override=None):
-    """True / False / None (unknown) for one symbol. --cas yes|no wins, then the config lists."""
-    if override in ("yes", "no"):
-        return override == "yes"
-    cfg = cfg if isinstance(cfg, dict) else {}
-    s = str(sym or "").upper()
-    if s in {str(x).upper() for x in cfg.get("non_cas_symbols") or []}:
-        return False
-    if s in {str(x).upper() for x in cfg.get("cas_symbols_extra") or []}:
-        return True
-    if cas_list is None:
-        return None
-    return s in cas_list
+    return shared_cas_status(sym, cfg=cfg, fo=cas_list, flag=override)[0]
 
 
 def pre_open_phase(d, t):
@@ -426,6 +325,7 @@ def market_status(now_utc, cal=FALLBACK, cas="all"):
     d, t = local.date(), local.time()
     ok, reason = trading_day(d, cal)
     st = {"now_ist": local.strftime("%Y-%m-%d %H:%M"), "date": d.isoformat(), "weekday": local.strftime("%A"),
+          "rule_versions": rule_versions(d),
           "calendar_known": d.year in cal.years, "calendar_source": cal.source,
           "open": False, "phase": "closed", "reason": reason}
     if d.isoformat() in cal.muhurat:
@@ -433,11 +333,14 @@ def market_status(now_utc, cal=FALLBACK, cas="all"):
                          "in a circular. This tool does not know those hours: check nseindia.com."
                          % cal.muhurat[d.isoformat()])
     if ok:
-        auction = d >= CAS_START
+        auction_rules = session_rules(True, d)
+        normal_rules = session_rules(False, d)
+        auction_start, auction_end = auction_rules["auction_start"], auction_rules["auction_end"]
+        auction_hours = "%s-%s" % (auction_start, auction_end) if auction_start else None
         if cas == "all":
             close = CLOSE
-            rules = session_rules(False, d)
-            st["mis_squareoff"] = "15:12 (CAS) / 15:25 (non-CAS)" if auction else rules["square_off"]
+            st["mis_squareoff"] = ("%s (CAS) / %s (non-CAS)" % (auction_rules["square_off"], normal_rules["square_off"])
+                                   if auction_rules["square_off"] != normal_rules["square_off"] else normal_rules["square_off"])
         else:
             rules = session_rules(cas, d)
             close = _hhmm(rules["close"])
@@ -445,8 +348,9 @@ def market_status(now_utc, cal=FALLBACK, cas="all"):
             st["cas"], st["session_label"] = cas, rules["label"]
         st.update({"pre_open": "09:00-09:10, matching 09:10-09:12" if d >= NEW_PRE_OPEN else "09:00-09:08",
                    "opens": OPEN.strftime("%H:%M"), "closes": close.strftime("%H:%M")})
-        if auction:
-            st["cas_close"], st["non_cas_close"], st["closing_auction"] = "15:15", "15:30", "15:15-15:35"
+        if auction_hours:
+            st["cas_close"], st["non_cas_close"], st["closing_auction"] = (
+                auction_rules["close"], normal_rules["close"], auction_hours)
         phase = pre_open_phase(d, t)
         if t < PRE_OPEN:
             st["reason"] = "before the pre-open (pre-open 09:00, normal session 09:15)"
@@ -454,14 +358,15 @@ def market_status(now_utc, cal=FALLBACK, cas="all"):
             st["phase"], st["reason"] = "pre_open", phase
         elif t < close:
             st["open"], st["phase"], st["reason"] = True, "open", "normal session"
-            if cas == "all" and auction and t >= datetime.time(15, 15):
+            if cas == "all" and auction_hours and t >= _hhmm(auction_start):
                 st["reason"] = ("normal session for non-CAS stocks; CAS (F&O) stocks are in the closing "
-                                "auction 15:15-15:35")
-        elif auction and t < datetime.time(15, 35) and cas != False:
+                                "auction %s" % auction_hours)
+        elif auction_hours and _hhmm(auction_start) <= t < _hhmm(auction_end) and cas is not False:
             st["phase"], st["reason"] = "closing_auction", ("continuous trading over: closing auction session "
-                                                            "15:15-15:35 (CAS stocks)")
-        elif CLOSING_SESSION[0] <= t < CLOSING_SESSION[1]:
-            st["phase"], st["reason"] = "closing", "after the close (closing session 15:40-16:00, at the closing price)"
+                                                            "%s (CAS stocks)" % auction_hours)
+        elif (datetime.time(15, 50) if auction_start == "15:31" else CLOSING_SESSION[0]) <= t < CLOSING_SESSION[1]:
+            start = "15:50" if auction_start == "15:31" else "15:40"
+            st["phase"], st["reason"] = "closing", "after the close (closing session %s-16:00, at the closing price)" % start
         else:
             st["reason"] = "after the close"
     nd = d if (ok and t < OPEN) else d + datetime.timedelta(days=1)
@@ -778,8 +683,20 @@ def write_prices(path, quotes, now_utc):
     stamp = _stamp(now_utc)
     for s, q in quotes.items():
         prices[s] = q["price"]
+        prov = make_provenance(
+            source=q.get("source") or "yahoo",
+            exchange=q.get("exchange", "NSE"),
+            symbol=s,
+            instrument_token=q.get("token") or s,
+            exchange_timestamp=q.get("time") or stamp,
+            retrieval_timestamp=stamp,
+            timezone="Asia/Kolkata",
+            interval="quote",
+            adjustment_status="unadjusted",
+        )
         detail[s] = {"exchange": q.get("exchange", "NSE"), "prev_close": q.get("prev_close"),
-                     "time": q.get("time"), "source": q.get("source"), "fetched": stamp}
+                     "time": q.get("time"), "source": q.get("source"), "fetched": stamp,
+                     "provenance": prov}
     sources = sorted({q.get("source") for q in quotes.values() if q.get("source")})
     doc = {"as_of": stamp, "currency": "INR", "source": ",".join(sources) or old.get("source", ""),
            "note": ("Yahoo quotes are free and delayed; broker prices came from the connected broker MCP. For "
@@ -791,14 +708,7 @@ def write_prices(path, quotes, now_utc):
 
 
 def _write(path, doc):
-    d = os.path.dirname(path)
-    if d:
-        os.makedirs(d, exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        json.dump(doc, fh, indent=2, ensure_ascii=False)
-        fh.write("\n")
-    os.replace(tmp, path)
+    atomic_write_json(path, doc)
 
 
 def _read(path, default):
@@ -858,11 +768,11 @@ def load_bands(offline=None, cache=None, now_utc=None):
     return parse_sec_list(text)
 
 
-def circuits(prev_close, band):
+def circuits(prev_close, band, *, day=None):
     """(lower, upper) circuit from the previous close and the band percent, on the tick."""
     up = float(prev_close) * (1 + band / 100.0)
     lo = float(prev_close) * (1 - band / 100.0)
-    return round_to_tick(lo, "up"), round_to_tick(up, "down")
+    return round_to_tick(lo, "up", day=day), round_to_tick(up, "down", day=day)
 
 
 # ---------------------------------------------------------------- rules
@@ -1013,7 +923,7 @@ def evaluate(rules, quotes, status, state, now_utc):
                 lo, up = q["circuit_limits"]
                 basis = "the broker's circuit limits for today"
             elif band and prev:
-                lo, up = circuits(prev, band)
+                lo, up = circuits(prev, band, day=today)
                 basis = "%g%% band from the previous close %s" % (band, inr(prev))
             else:
                 continue
@@ -1033,6 +943,18 @@ def evaluate(rules, quotes, status, state, now_utc):
                        "; india-risk blocks new entries near the upper circuit" if side == "upper" else ""))})
                 rung[rid] = stamp
     state["last_check"] = stamp
+    state["rule_versions"] = rule_versions(today)
+    state["provenance"] = make_provenance(
+        source=",".join(sorted({q.get("source") for q in quotes.values() if q.get("source")})) or "alerts",
+        exchange="NSE",
+        symbol=",".join(sorted(quotes)) or "ALERTS",
+        instrument_token="ALERTS",
+        exchange_timestamp=stamp,
+        retrieval_timestamp=stamp,
+        timezone="Asia/Kolkata",
+        interval="quote",
+        adjustment_status="unadjusted",
+    )
     return rings, state
 
 
@@ -1128,7 +1050,11 @@ def today_lines(st, d):
                    "09:10-09:12, buffer to 09:15. Normal session from 09:15.")
     else:
         out.append("Pre-open: 09:00-09:08 (orders to 09:07). Normal session from 09:15.")
-    if d >= CAS_START:
+    rules = session_rules(True, d)
+    if rules["auction_start"] == "15:31":
+        out.append("Close: continuous equity trading ends at 15:30. CAS order entry begins at 15:31 and ends by 15:40.")
+        out.append("Zerodha MIS auto square-off: 15:25 for all equity stocks.")
+    elif rules["auction_start"]:
         out.append("Close: CAS stocks (with F&O contracts) trade continuously to 15:15, then the closing "
                    "auction 15:15-15:35; non-CAS stocks trade to 15:30.")
         out.append("Zerodha MIS auto square-off: 15:12 for CAS stocks, 15:25 for non-CAS (\u20b950 + GST per order).")
@@ -1180,6 +1106,7 @@ def cmd_clock(a):
         if st.get("muhurat"):
             print(st["muhurat"])
         print("Holidays: %s." % cal.source)
+        print("Rule versions: " + format_rule_versions(st["rule_versions"]))
         for line in (note, calendar_warning(st)):
             if line:
                 print(line)
@@ -1293,6 +1220,7 @@ def cmd_check(a):
     else:
         print("NSE %s (%s IST, %s)." % ("OPEN" if status["open"] else "closed", status["now_ist"],
                                         status["reason"]))
+        print("Rule versions: " + format_rule_versions(status["rule_versions"]))
         for line in (status.get("muhurat"), note, calendar_warning(status)):
             if line:
                 print(line)
@@ -1325,13 +1253,22 @@ def cmd_add(a):
         cas = _cas_for(a, parse_symbol(plan.get("symbol", ""), plan.get("exchange"))[0], now) \
             if plan.get("symbol") else None
         new = rules_from_plan(plan, (cfg or {}).get("flat_by"), cas)
+        intent_id = plan.get("intent_id")
+        if intent_id:
+            for r in new:
+                r["intent_id"] = intent_id
         ids = {r["id"] for r in new}
+        existing_same_intent = [r for r in doc["rules"] if intent_id and r.get("intent_id") == intent_id]
+        if existing_same_intent and len(existing_same_intent) == len(new):
+            print("Alert rules for intent %s already exist (idempotent skip)." % intent_id)
+            return 0
         doc["rules"] = [r for r in doc["rules"] if r.get("id") not in ids] + new
-        state = _read(a.state, {})
-        if state.get("rung"):
-            for i in ids:
-                state["rung"].pop(i, None)
-            _write(a.state, state)
+        with locked_file(a.state):
+            state = _read(a.state, {})
+            if state.get("rung"):
+                for i in ids:
+                    state["rung"].pop(i, None)
+                _write(a.state, state)
         _write(a.rules, doc)
         for r in new:
             print("Added %s: %s" % (r["id"], json.dumps(r)))
@@ -1381,6 +1318,12 @@ def cmd_add(a):
         elif a.below is not None:
             rule = {"type": "below", "price": a.below}
         elif a.stop is not None:
+            for existing in doc.get("rules", []):
+                if existing.get("symbol") == sym and existing.get("type") == "stop" and existing.get("price") is not None:
+                    try:
+                        guard_stop_update(existing["price"], a.stop)
+                    except ValueError as exc:
+                        raise AlertError(str(exc)) from exc
             rule = {"type": "stop", "price": a.stop}
         elif a.target is not None:
             rule = {"type": "target", "price": a.target}
@@ -1454,7 +1397,7 @@ def main(argv=None):
         p.add_argument("--now", help="pretend it is this time (no offset = IST)")
         p.add_argument("--offline", metavar="DIR", help="read yahoo-<SYM>.NS.json, nse-holidays.json, "
                                                         "sec_list.csv from DIR, no network")
-        p.add_argument("--holidays", default="trader-in/holidays.json", help="NSE holiday cache")
+        p.add_argument("--holidays", default=work_path("holidays.json"), help="NSE holiday cache")
         p.add_argument("--refresh", action="store_true", help="fetch the NSE holiday list again")
         p.add_argument("--json", action="store_true")
 
@@ -1469,8 +1412,8 @@ def main(argv=None):
 
     def cas_args(p):
         p.add_argument("--cas", choices=["yes", "no"], help="force the symbol's closing-auction (F&O) status")
-        p.add_argument("--fo-list", default="trader-in/fo_list.txt", help="cache of NSE's F&O (CAS) symbols")
-        p.add_argument("--config", default="trader-in/config.json",
+        p.add_argument("--fo-list", default=work_path("fo_list.txt"), help="cache of NSE's F&O (CAS) symbols")
+        p.add_argument("--config", default=work_path("config.json"),
                        help="cas_symbols_extra / non_cas_symbols (and flat_by for add)")
 
     p = sub.add_parser("clock", help="is NSE open?")
@@ -1485,26 +1428,26 @@ def main(argv=None):
     price_args(p)
     p.add_argument("symbols", nargs="*")
     p.add_argument("--holdings", action="store_true", help="add symbols from your portfolio and plan")
-    p.add_argument("--portfolio", default="trader-in/portfolio.json")
-    p.add_argument("--plan", default="trader-in/plan.json")
+    p.add_argument("--portfolio", default=work_path("portfolio.json"))
+    p.add_argument("--plan", default=work_path("plan.json"))
     p.add_argument("--prices-in", default=None, help="use fresh pushed prices from this prices.json")
-    p.add_argument("--write", nargs="?", const="trader-in/prices.json", metavar="PATH",
+    p.add_argument("--write", nargs="?", const=work_path("prices.json"), metavar="PATH",
                    help="save to prices.json (default trader-in/prices.json)")
     p = sub.add_parser("check", help="check every rule, ring what hit")
     cal_args(p)
     price_args(p)
-    p.add_argument("--rules", default="trader-in/alerts.json")
-    p.add_argument("--state", default="trader-in/state/alerts.json")
-    p.add_argument("--prices-out", default="trader-in/prices.json")
+    p.add_argument("--rules", default=work_path("alerts.json"))
+    p.add_argument("--state", default=work_path("state/alerts.json"))
+    p.add_argument("--prices-out", default=work_path("prices.json"))
     p.add_argument("--prices-in", default=None,
                    help="read fresh pushed prices from here (default: the --prices-out file)")
-    p.add_argument("--bands", default="trader-in/sec_list.csv", help="cache of NSE's sec_list.csv")
+    p.add_argument("--bands", default=work_path("sec_list.csv"), help="cache of NSE's sec_list.csv")
     p.add_argument("--broker-instrument", action="append", metavar="FILE",
                    help="a saved broker instrument-lookup answer, e.g. Kite's search_instruments: today's official circuit limits (repeatable)")
     p.add_argument("--no-write", action="store_true")
     p = sub.add_parser("add", help="add a rule")
-    p.add_argument("--rules", default="trader-in/alerts.json")
-    p.add_argument("--state", default="trader-in/state/alerts.json")
+    p.add_argument("--rules", default=work_path("alerts.json"))
+    p.add_argument("--state", default=work_path("state/alerts.json"))
     p.add_argument("--symbol")
     g = p.add_mutually_exclusive_group()
     g.add_argument("--above", type=float)
@@ -1520,7 +1463,7 @@ def main(argv=None):
                    help="a reminder 3 minutes before Zerodha's MIS square-off: 15:09 CAS, 15:22 non-CAS (--at to move it)")
     p.add_argument("--at", metavar="HH:MM", help="a time alert, IST")
     p.add_argument("--within", type=float, help="circuit: percent from the circuit (default 1)")
-    p.add_argument("--plan", default="trader-in/plan.json")
+    p.add_argument("--plan", default=work_path("plan.json"))
     cas_args(p)
     p.add_argument("--offline", metavar="DIR", help="read fo_mktlots.csv from DIR, no network")
     p.add_argument("--refresh", action="store_true", help="fetch the F&O list again")
@@ -1531,11 +1474,11 @@ def main(argv=None):
     p.add_argument("--note")
     p.add_argument("--id")
     p = sub.add_parser("list", help="list the rules")
-    p.add_argument("--rules", default="trader-in/alerts.json")
-    p.add_argument("--state", default="trader-in/state/alerts.json")
+    p.add_argument("--rules", default=work_path("alerts.json"))
+    p.add_argument("--state", default=work_path("state/alerts.json"))
     p = sub.add_parser("reset", help="re-arm a rule that rang")
     p.add_argument("id")
-    p.add_argument("--state", default="trader-in/state/alerts.json")
+    p.add_argument("--state", default=work_path("state/alerts.json"))
     a = ap.parse_args(argv)
     if not a.cmd:
         ap.print_help()
@@ -1551,4 +1494,10 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    # The output carries the rupee sign: a Windows console (cp1252) cannot print it, so write UTF-8.
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
     sys.exit(main())

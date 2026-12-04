@@ -6,7 +6,7 @@ description: >-
   no paper account, so paper is a simulated fill recorded on this computer
   and never a Kite call), never without your yes. Shows each order as a
   plain ticket (entry, stop-loss, target, max loss at the stop with charges)
-  plus the exact Kite place_order call and the exit-leg calls (SL-M + LIMIT
+  plus the exact Kite place_order call and exit-leg calls for live tickets (SL-M + LIMIT
   for MIS, a two-leg place_gtt_order for CNC), records your yes word for
   word, then Claude's own Allow once / Deny card asks again. Builds the sell
   ticket that closes a day trade by your flat-by time (before Zerodha's
@@ -99,7 +99,9 @@ own tool list (version v0.3.2). Its tools: `login`; read only `get_profile`,
    - **Claude Desktop**: Customize > Connectors > Add custom connector, URL
      `https://mcp.kite.trade/mcp`. Or Settings > Developer > Edit Config and
      add the block in `claude_desktop_config.example.json` here (it uses
-     `npx mcp-remote`, so Node.js must be installed), then restart Claude Desktop.
+     `npx mcp-remote@0.1.37`, pinned to the reviewed version checked on
+     2026-12-04; never run a floating unpinned `npx mcp-remote` without an
+     explicit upgrade review), then restart Claude Desktop.
    No API key goes in that file: the hosted server needs none.
 2. **Log in.** First check with a cheap read: `get_ltp` with `["NSE:RELIANCE"]`. If it answers "log in
    first" (or any session error), call `login`. It returns a link to Zerodha's own
@@ -207,13 +209,7 @@ ORDER 1 of 1, PAPER (simulated here, nothing goes to Zerodha), Zerodha Kite
   last price 1227.80 (Kite, live, get_ltp)
   READY: india-risk PASS, waiting for your yes
   Paper: after your yes, ticket.py records a simulated fill. No Kite call is made.
-  These are the calls a live account would make:
-    place_order with exactly:
-      {"variety": "regular", "exchange": "NSE", "tradingsymbol": "RELIANCE", "transaction_type": "BUY",
-       "quantity": 30, "product": "MIS", "order_type": "MARKET", "validity": "DAY", "tag": "indiabudget"}
-  Step 2, after the entry fills, the exit legs (same yes, each its own Allow once card):
-    place_order with exactly: {... "transaction_type": "SELL", "quantity": 30, "order_type": "SL-M", "trigger_price": 1215.3 ...}
-    place_order with exactly: {... "transaction_type": "SELL", "quantity": 30, "order_type": "LIMIT", "price": 1240.3 ...}
+  Reply "yes" to simulate this order, or "no" to skip it.
 ```
 
 The user replies "yes". In paper mode ticket.py records BUY 30 RELIANCE at

@@ -1,0 +1,51 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>India Day Trader · Market desk</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand"><span class="brand-mark" aria-hidden="true">ID</span> India day-trader <span class="muted">market desk · read-only</span></div>
+  <div id="mode" class="mode-badge">...</div>
+  <div id="clock" class="clock"></div>
+  <div id="refresh" class="muted small"></div>
+</header>
+<div id="banner" class="banner" hidden></div>
+<nav class="tabs" role="tablist" aria-label="Sections">
+  <button role="tab" data-tab="today" aria-selected="true">Today</button>
+  <button role="tab" data-tab="candidates">Candidates</button>
+  <button role="tab" data-tab="orders">Orders and risk</button>
+  <button role="tab" data-tab="performance">Performance</button>
+  <button role="tab" data-tab="calibration">Calibration</button>
+  <button role="tab" data-tab="comparison">Paper vs live</button>
+  <button role="tab" data-tab="journal">Journal</button>
+  <button role="tab" data-tab="health">Data health</button>
+  <button role="tab" data-tab="swing">Swing</button>
+  <button role="tab" data-tab="board">Board</button>
+  <button role="tab" data-tab="settings">Settings and connections</button>
+  <button role="tab" data-tab="storage">Storage</button>
+  <button role="tab" data-tab="roadmap">Roadmap</button>
+</nav>
+<main>
+  <section id="tab-today" class="tab" role="tabpanel"></section>
+  <section id="tab-candidates" class="tab" role="tabpanel" hidden></section>
+  <section id="tab-orders" class="tab" role="tabpanel" hidden></section>
+  <section id="tab-performance" class="tab" role="tabpanel" hidden></section>
+  <section id="tab-calibration" class="tab" role="tabpanel" hidden></section>
+  <section id="tab-comparison" class="tab" role="tabpanel" hidden></section>
+  <section id="tab-journal" class="tab" role="tabpanel" hidden></section>
+  <section id="tab-health" class="tab" role="tabpanel" hidden></section>
+  <section id="tab-swing" class="tab" role="tabpanel" hidden></section>
+  <section id="tab-board" class="tab" role="tabpanel" hidden></section>
+  <section id="tab-settings" class="tab" role="tabpanel" hidden></section>
+  <section id="tab-storage" class="tab" role="tabpanel" hidden></section>
+  <section id="tab-roadmap" class="tab" role="tabpanel" hidden></section>
+</main>
+<div id="tip" class="tip" role="tooltip" hidden></div>
+<footer class="muted small">Shows what the skills wrote to trader-in/. It never places orders, never arms live, never shows secrets. Paper trading only until the live gate is passed.</footer>
+<script src="/app.js"></script>
+</body>
+</html>

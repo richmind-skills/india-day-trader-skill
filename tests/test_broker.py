@@ -115,10 +115,15 @@ class DesktopConfig(unittest.TestCase):
     def test_example_is_the_hosted_kite_server_with_no_keys(self):
         with open(os.path.join(ROOT, "india-broker", "claude_desktop_config.example.json")) as fh:
             text = fh.read()
-        server = json.loads(text)["mcpServers"]["kite"]
-        self.assertEqual((server["command"], server["args"]), ("npx", ["mcp-remote", "https://mcp.kite.trade/mcp"]))
+        doc = json.loads(text)
+        server = doc["mcpServers"]["kite"]
+        self.assertEqual((server["command"], server["args"]), ("npx", ["mcp-remote@0.1.37", "https://mcp.kite.trade/mcp"]))
         self.assertNotIn("KEY", text.upper())
         self.assertNotIn("SECRET", text.upper())
+        from india_core.trading_config import validate_mcp_config
+        self.assertTrue(validate_mcp_config(doc))
+        with self.assertRaisesRegex(ValueError, "unpinned mcp-remote"):
+            validate_mcp_config({"mcpServers": {"kite": {"command": "npx", "args": ["mcp-remote", "https://mcp.kite.trade/mcp"]}}})
 
     def test_skill_names_real_kite_tools_only(self):
         with open(os.path.join(ROOT, "india-broker", "SKILL.md"), encoding="utf-8") as fh:
@@ -153,6 +158,23 @@ class Flow(unittest.TestCase):
         c["paper"] = False
         with open(self.cfg, "w") as fh:
             json.dump(c, fh)
+        with open(self.orders) as fh:
+            orders = json.load(fh)
+        orders["paper"] = False
+        with open(self.orders, "w") as fh:
+            json.dump(orders, fh)
+
+    def test_paper_orders_cannot_be_reused_in_live_mode(self):
+        self.run_risk()
+        self.live()
+        shutil.copyfile(ORDERS_PATH, self.orders)
+        code, out, err = run(self.args("approve", "--index", "1", "--reply", "yes"))
+        self.assertEqual(code, 1)
+        self.assertEqual(out, "")
+        self.assertIn("Order file paper/live mode does not match", err)
+        self.assertFalse(os.path.exists(self.state))
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(self.run_risk(), 1)
 
     def args(self, *extra, **kw):
         return list(extra) + ["--orders", self.orders, "--config", self.cfg, "--risk", self.risk,
@@ -188,9 +210,16 @@ class Flow(unittest.TestCase):
         for part in PLAIN.split(" / "):
             self.assertIn("  " + part + "\n", text)
         self.assertIn("READY: india-risk PASS", text)
-        self.assertIn('"trigger_price": 1215.3', text)
+        self.assertNotIn("place_order", text)
+        self.assertNotIn('"trigger_price"', text)
         self.assertNotIn('"plan"', text)
         self.assertNotIn('"why"', text)
+        code, text, _ = run(self.args("show", "--index", "1", "--json"))
+        self.assertEqual(code, 0)
+        preview = json.loads(text)
+        self.assertIs(preview["executable"], False)
+        self.assertIsNone(preview["tool_input"])
+        self.assertEqual(preview["exit_calls"], [])
         code, text, _ = run(self.args("approve", "--index", "1", "--reply", "sure", "--portfolio", self.pf))
         self.assertEqual(code, 1)
         self.assertIn("Not recorded", text)
@@ -252,7 +281,7 @@ class Flow(unittest.TestCase):
         self.assertIn("SELL 30 shares of NSE:RELIANCE, market, intraday (MIS), good for today (flat by 15:10 IST)",
                       text)
         self.assertIn("replaced 1 earlier proposal", text)
-        self.assertIn("cancel_order", text)
+        self.assertNotIn("cancel_order", text)
         with open(self.orders) as fh:
             o = json.load(fh)["orders"][0]
         self.assertEqual(ticket.tool_input(o), {"variety": "regular", "exchange": "NSE", "tradingsymbol": "RELIANCE",
@@ -294,6 +323,7 @@ class Flow(unittest.TestCase):
         code, text, _ = run(self.args("show", "--index", "1", "--kite-ltp", KITE_LTP))
         self.assertIn("last price 1190.00 (Kite, live, get_ltp)", text)
         self.live()
+        self.run_risk()
         code, text, _ = run(self.args("show", "--index", "1"))
         self.assertIn("last price: NOT FETCHED. Before this live order, call get_ltp (read only) with "
                       "[\"NSE:RELIANCE\"]", text)
@@ -352,6 +382,79 @@ class Flow(unittest.TestCase):
                             "--portfolio", self.pf, "--config", self.cfg, "--state", self.state])
         self.assertEqual(code, 1)
         self.assertNotIn("Traceback", err)
+
+    def test_paper_and_shadow_never_emit_executable_broker_instructions(self):
+        self.run_risk()
+        broker_tools = ("place_order", "modify_order", "cancel_order", "place_gtt_order", "delete_gtt_order")
+        # Paper: walk every ticket command and verify no executable instruction is emitted
+        for cmd_args in (
+            self.args("show", "--index", "1"),
+            self.args("show", "--index", "1", "--json"),
+            self.args("exits", "--index", "1"),
+            self.args("approve", "--index", "1", "--reply", "yes", "--portfolio", self.pf),
+            ["flatten", "--symbol", "RELIANCE", "--orders", self.orders, "--portfolio", self.pf,
+             "--plan", PLAN_PATH, "--config", self.cfg, "--now", NOW],
+            self.args("decline", "--index", "1", "--reply", "no"),
+        ):
+            code, out, err = run(cmd_args)
+            self.assertEqual(code, 0, err or out)
+            for tool in broker_tools:
+                self.assertNotIn(tool, out, "%s leaked %s" % (cmd_args, tool))
+        with open(self.orders, encoding="utf-8") as fh:
+            self.assertIs(json.load(fh)["executable"], False)
+
+        # Reset state, orders and test shadow mode + expired mode.json even with live config
+        for path in (self.state, self.pf, self.risk):
+            if os.path.exists(path):
+                os.unlink(path)
+        shutil.copy(ORDERS_PATH, self.orders)
+        self.live()
+        self.run_risk()
+        mode_path = os.path.join(self.d, "mode.json")
+        with open(mode_path, "w", encoding="utf-8") as fh:
+            json.dump({"mode": "shadow", "expires": "2026-10-19T15:30:00+05:30"}, fh)
+        code, text, _ = run(self.args("show", "--index", "1", "--json"))
+        self.assertEqual(code, 0)
+        shadow = json.loads(text)
+        self.assertIs(shadow["executable"], False)
+        self.assertEqual(shadow["lane"], "shadow")
+        self.assertIsNone(shadow["tool_input"])
+        self.assertEqual(shadow["exit_calls"], [])
+        code, _, err = run(self.args("approve", "--index", "1", "--reply", "yes", "--portfolio", self.pf))
+        self.assertEqual(code, 1)
+        self.assertIn("not armed", err)
+
+        # Armed live lane marks ready tickets executable=True
+        with open(mode_path, "w", encoding="utf-8") as fh:
+            json.dump({"mode": "live", "expires": "2026-10-19T15:30:00+05:30"}, fh)
+        code, text, _ = run(self.args("show", "--index", "1", "--json"))
+        self.assertEqual(code, 0)
+        live = json.loads(text)
+        self.assertIs(live["executable"], True)
+        self.assertEqual(live["lane"], "live")
+        self.assertEqual(live["tool"], "place_order")
+
+    def test_idempotent_intent_ids_and_replay_produce_identical_ledger_and_portfolio(self):
+        with open(self.cfg) as fh:
+            cfg = json.load(fh)
+        events = [
+            {"at": "2026-10-19T09:50:00+05:30", "date": TODAY, "index": 1, "intent_id": "2026-10-19-001-abc",
+             "symbol": "RELIANCE", "exchange": "NSE", "side": "buy", "qty": 30, "product": "MIS",
+             "status": "approved", "reply": "yes"},
+            {"at": "2026-10-19T09:50:00+05:30", "date": TODAY, "index": 1, "intent_id": "2026-10-19-001-abc",
+             "symbol": "RELIANCE", "exchange": "NSE", "side": "buy", "qty": 30, "product": "MIS",
+             "status": "placed", "paper_fill": True},
+            {"at": "2026-10-19T09:50:00+05:30", "date": TODAY, "index": 1, "intent_id": "2026-10-19-001-abc",
+             "symbol": "RELIANCE", "exchange": "NSE", "side": "buy", "qty": 30, "price": 1227.80,
+             "product": "MIS", "status": "filled", "paper_fill": True, "fill_id": "2026-10-19-001-abc:fill"},
+        ]
+        st1, pf1 = ticket.replay_events(events, self.state, self.pf, cfg)
+        st2, pf2 = ticket.replay_events(events, self.state, self.pf, cfg)
+        self.assertEqual(st1, st2)
+        self.assertEqual(pf1, pf2)
+        self.assertEqual(len(st2["orders"]), 3)
+        self.assertEqual(pf2["cash"], 13166.0)
+        self.assertEqual(pf2["positions"][0]["shares"], 30)
 
 
 if __name__ == "__main__":

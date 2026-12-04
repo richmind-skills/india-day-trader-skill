@@ -1,0 +1,68 @@
+{
+  "_note": "Copy to config/settings.json (git-ignored) and edit. No passwords, keys or tokens in this file: they live outside the repo (see docs/configuration.md). Read today by india-dashboard (serve.py, archive.py); the skills read it once REQ-CORE-03 is built and use trader-in/config.json until then.",
+
+  "broker": {
+    "name": "zerodha",
+    "connection": "kite-mcp",
+    "_connection_options": "kite-mcp (today: login in the browser through Claude, nothing stored) | kite-connect (optional later, needs an API subscription)",
+    "mcp_url": "https://mcp.kite.trade/mcp",
+    "order_tools_need_approval": true,
+    "kite_connect": {
+      "enabled": false,
+      "api_key_env": "KITE_API_KEY",
+      "api_secret_env": "KITE_API_SECRET",
+      "access_token_file": "%LOCALAPPDATA%/india-trader/kite_token.json",
+      "_note": "Only the NAMES of environment variables and a token path outside the repo. The token expires every day."
+    }
+  },
+
+  "paper": {
+    "enabled": true,
+    "_note": "Paper (dummy) trading is always on, also when live is armed. Today the switch is \"paper\": true in trader-in/config.json; later trader-in/mode.json written by mode.py.",
+    "engine": "india-paper",
+    "price_feed": "kite-mcp",
+    "_price_feed_options": "kite-mcp (feed A: Claude loop with the broker MCP) | yahoo (feed B: standalone, indicative) | kite-ticker (feed C: streaming, later)",
+    "poll_seconds": 60,
+    "fill_model": "india-paper/fillmodel.json",
+    "ledger_dir": "trader-in/paper",
+    "record_tape": true,
+    "tape_dir": "trader-in/tape"
+  },
+
+  "mode_file": "trader-in/mode.json",
+
+  "storage": {
+    "working_dir": "trader-in",
+    "_working_dir_note": "Local disk only. Never a Google Drive, OneDrive or Dropbox folder.",
+    "archive_dir": "~/india-trader/archive",
+    "_archive_dir_note": "Daily archive (india-dashboard/archive.py). Local disk until Google Drive is connected. The TRADER_ARCHIVE environment variable wins over this value.",
+    "drive_archive_dir": "G:/My Drive/india-trader/archive",
+    "_drive_archive_dir_note": "Google Drive for desktop folder, the migration target: archive.py migrate --to this folder, then set TRADER_ARCHIVE to it.",
+    "archive_after": "16:00",
+    "colab_dir": "G:/My Drive/india-trader/colab",
+    "keep_local_days": 30
+  },
+
+  "dashboard": {
+    "_note": "Local web UI (india-dashboard/serve.py, REQ-UI-01). Open in a browser or VS Code's Simple Browser.",
+    "host": "127.0.0.1",
+    "_host_note": "Loopback only. Any other address needs an explicit flag (REQ-UI-02).",
+    "port": 8765,
+    "refresh_seconds": 10,
+    "controls": "read-only",
+    "_controls_options": "read-only (U1) | reduce-risk (U2: kill switch, disarm, mark alert seen). Never: arm live, approve orders, raise limits, enter secrets.",
+    "snapshot": {
+      "enabled": false,
+      "_note": "C1 hybrid view: sanitised read-only copy for the phone (REQ-CLOUD-01).",
+      "target": "private-artifact",
+      "every_minutes": 60
+    }
+  },
+
+  "notifications": {
+    "channel": "windows-popup",
+    "_channel_options": "windows-popup | telegram | email",
+    "telegram_bot_token_env": "TELEGRAM_BOT_TOKEN",
+    "telegram_chat_id_env": "TELEGRAM_CHAT_ID"
+  }
+}

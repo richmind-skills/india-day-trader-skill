@@ -1,0 +1,60 @@
+{
+  "version": "2026-12-04",
+  "checked_on": "2026-12-04",
+  "sources": {
+    "broker_mcp": {
+      "name": "Connected Broker MCP (e.g. Zerodha Kite MCP)",
+      "fetcher": "claude-mcp-tools",
+      "status": "approved",
+      "basis": "User's authenticated retail broker session via official MCP connector",
+      "checked_on": "2026-12-04",
+      "attribution": "broker",
+      "retention": "Session quotes/bars saved locally in trader-in/ and archived per CA retention policy"
+    },
+    "offline_fixture": {
+      "name": "Local offline JSON/CSV fixture or recorded tape",
+      "fetcher": "offline",
+      "status": "approved",
+      "basis": "Local user-supplied or recorded tape archive",
+      "checked_on": "2026-12-04",
+      "attribution": "offline",
+      "retention": "Local working folder and user archive"
+    },
+    "yahoo_chart": {
+      "name": "Yahoo Finance v8 chart and spark endpoints",
+      "fetcher": "india-scanner/scan.py, india-entry/entry.py, india-exit/exit.py, india-timemachine/timemachine.py, india-alerts/alerts.py, india-news/news.py",
+      "status": "pending_terms_review",
+      "basis": "Unofficial public endpoint; indicative manual use only until owner records written terms review",
+      "checked_on": "2026-12-04",
+      "attribution": "Yahoo Finance (indicative, delayed)",
+      "retention": "Not approved for unattended scheduled runs or promotion-gate evaluation"
+    },
+    "nse_archives": {
+      "name": "NSE CSV archives (EQUITY_L.csv, sec_list.csv, fo_mktlots.csv, bulk.csv, block.csv)",
+      "fetcher": "india-scanner/scan.py, india-exit/exit.py, india-alerts/alerts.py, india-insiders/insiders.py",
+      "status": "pending_terms_review",
+      "basis": "Public exchange archive URLs; owner must verify automated fetch and redistribution terms",
+      "checked_on": "2026-12-04",
+      "attribution": "NSE India",
+      "retention": "Local working cache only; not approved for unattended scheduled scraping without terms sign-off"
+    },
+    "nse_api_filings": {
+      "name": "NSE corporate announcements, XBRL financial results, and PIT APIs",
+      "fetcher": "india-news/news.py, india-analyst/results.py, india-insiders/insiders.py",
+      "status": "pending_terms_review",
+      "basis": "Public exchange website/API with rate limiting; requires owner terms check before scheduled automation",
+      "checked_on": "2026-12-04",
+      "attribution": "NSE India corporate filings",
+      "retention": "Local state cache and report summaries"
+    },
+    "google_news_rss": {
+      "name": "Google News RSS (India edition)",
+      "fetcher": "india-news/news.py",
+      "status": "pending_terms_review",
+      "basis": "Public RSS feed; manual briefing only pending terms verification for scheduled runs",
+      "checked_on": "2026-12-04",
+      "attribution": "Publisher source linked in RSS item",
+      "retention": "Seen item IDs only in state/news.json"
+    }
+  }
+}

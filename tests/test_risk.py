@@ -448,6 +448,80 @@ class Cli(unittest.TestCase):
         self.assertIn("--now wants", err.getvalue())
         self.assertNotIn("Traceback", err.getvalue())
 
+    def test_preflight_gate_blocks_entries_without_pass_and_allows_exits(self):
+        # Missing preflight PASS when required blocks entry
+        blocked = check.check([rel()], cfg(), now=at(NOW), sec_list=SEC, require_preflight=True)
+        self.assertEqual(verdicts(blocked), ["BLOCK"])
+        self.assertIn("preflight: no PASS", reasons(blocked))
+        # Explicit preflight BLOCK blocks entry
+        pf_block = {"verdict": "BLOCK", "reasons": ["stale quote: age 45s"]}
+        blocked2 = check.check([rel()], cfg(), now=at(NOW), sec_list=SEC, preflight=pf_block)
+        self.assertEqual(verdicts(blocked2), ["BLOCK"])
+        self.assertIn("stale quote", reasons(blocked2))
+        # Explicit preflight PASS allows entry
+        pf_pass = {"verdict": "PASS", "reasons": []}
+        passed = check.check([rel()], cfg(), now=at(NOW), sec_list=SEC, preflight=pf_pass)
+        self.assertEqual(verdicts(passed), ["PASS"])
+        # Exit is never blocked even if preflight failed
+        pf = {"cash": 10000, "positions": [{"ticker": "RELIANCE", "shares": 30}]}
+        sell = {"variety": "regular", "exchange": "NSE", "tradingsymbol": "RELIANCE", "transaction_type": "SELL",
+                "quantity": 30, "product": "MIS", "order_type": "MARKET", "validity": "DAY"}
+        ex = check.check([sell], cfg(), portfolio=pf, now=at(NOW), sec_list=SEC, preflight=pf_block, require_preflight=True)
+        self.assertEqual(verdicts(ex), ["PASS"])
+
+    def test_fail_closed_daily_risk_counters_and_kill_switch(self):
+        # Approved, placed, and filled entries all consume daily limits; missing max_loss uses per-trade cap (500)
+        st = {"orders": [
+            placed("TCS", status="approved", max_loss=None),
+            placed("INFY", status="placed", max_loss=400.0),
+            placed("SBIN", status="filled", max_loss=300.0),
+            placed("WIPRO", status="denied", max_loss=999.0),
+            placed("HDFCBANK", status="failed", max_loss=999.0),
+        ]}
+        res = check.check([rel()], cfg(max_trades_per_day=5), state=st, now=at(NOW), sec_list=SEC)
+        self.assertEqual((res["today"]["entries_placed"], res["today"]["loss_at_risk"]), (3, 1200.0))
+        self.assertEqual(verdicts(res), ["BLOCK"])
+        self.assertIn("daily loss", reasons(res))
+
+        # Unknown order state or corrupt state blocks new entries while exits remain available
+        bad_st = {"orders": [placed("TCS", status="mystery")]}
+        pf = {"cash": 10000, "positions": [{"ticker": "RELIANCE", "shares": 30}]}
+        sell = {"variety": "regular", "exchange": "NSE", "tradingsymbol": "RELIANCE", "transaction_type": "SELL",
+                "quantity": 30, "product": "MIS", "order_type": "MARKET", "validity": "DAY"}
+        blocked_entry = check.check([rel()], cfg(), state=bad_st, now=at(NOW), sec_list=SEC)
+        self.assertEqual(verdicts(blocked_entry), ["BLOCK"])
+        self.assertIn("risk state unsafe", reasons(blocked_entry))
+        allowed_exit = check.check([sell], cfg(), portfolio=pf, state=bad_st, now=at(NOW), sec_list=SEC)
+        self.assertEqual(verdicts(allowed_exit), ["PASS"])
+
+        # Kill switch via mode.py stop / resume blocks entries and allows exits
+        import shutil
+        import subprocess
+        import sys
+        with tempfile.TemporaryDirectory() as d:
+            shutil.copyfile(CFG_PATH, os.path.join(d, "config.json"))
+            shutil.copyfile(ORDERS_PATH, os.path.join(d, "orders.json"))
+            with open(os.path.join(d, "portfolio.json"), "w", encoding="utf-8") as fh:
+                json.dump(pf, fh)
+            stop_cmd = subprocess.run([sys.executable, os.path.join(ROOT, "mode.py"), "stop", "--working-dir", d,
+                                       "--reason", "test halt"], capture_output=True, encoding="utf-8")
+            self.assertEqual(stop_cmd.returncode, 0, stop_cmd.stderr)
+            self.assertTrue(os.path.exists(os.path.join(d, "STOP")))
+            risk_cmd = subprocess.run(
+                [sys.executable, os.path.join(ROOT, "india-risk", "check.py"),
+                 "--orders", os.path.join(d, "orders.json"), "--config", os.path.join(d, "config.json"),
+                 "--portfolio", os.path.join(d, "portfolio.json"), "--now", NOW, "--no-write"],
+                capture_output=True, encoding="utf-8",
+            )
+            self.assertEqual(risk_cmd.returncode, 1, risk_cmd.stderr)
+            self.assertIn("kill switch", risk_cmd.stdout.lower())
+            res_ks = check.check([sell], cfg(), portfolio=pf, now=at(NOW), sec_list=SEC, kill_switch=True)
+            self.assertEqual(verdicts(res_ks), ["PASS"])
+            res_cmd = subprocess.run([sys.executable, os.path.join(ROOT, "mode.py"), "resume", "--working-dir", d],
+                                     capture_output=True, encoding="utf-8")
+            self.assertEqual(res_cmd.returncode, 0)
+            self.assertFalse(os.path.exists(os.path.join(d, "STOP")))
+
 
 if __name__ == "__main__":
     unittest.main()

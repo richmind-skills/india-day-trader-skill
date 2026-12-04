@@ -90,6 +90,26 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+# The shared package is a sibling of the skill folders.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+from india_core.market import (  # noqa: E402
+    CAS_START,
+    IST,
+    IST_OFFSET,
+    format_rule_versions,
+    ist_to_utc,
+    round_scanner_quote as round_to_tick,
+    rule_versions,
+    session_rules,
+    tick_size,
+    to_ist,
+)
+from india_core.data_sources import SourcePermissionError, check_source_permission  # noqa: E402
+from india_core.paths import work_path  # noqa: E402
+from india_core.provenance import make_provenance  # noqa: E402
+from india_core.calendar import NSE_HOLIDAYS_2026, parse_holidays, read_holidays, trading_day as regular_trading_day
+from india_core.fo import parse_fo_list, read_fo_list, write_fo_list
+
 UA = "Mozilla/5.0 (compatible; india-day-trader-skill/1.0; +https://github.com/)"   # Yahoo: a fake Chrome UA gets 429
 NSE_UA = ("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) "
           "Chrome/130 Safari/537.36")                                                  # NSE: hangs on script UAs
@@ -111,45 +131,21 @@ MAX_CONFIRM = 200   # stage-2 v8 charts per orb scan, most traded first
 MIN_DAILY_BARS = 30
 MAX_EMPTY = 3       # empty (null) 5-minute bars a chart may have after the range
 NEAR_UC = 0.01      # within 1 % of the upper circuit
-DEFAULT_UNIVERSE = "trader-in/universe.txt"
-DEFAULT_HOLIDAYS = "trader-in/holidays.json"
-DEFAULT_FO_LIST = "trader-in/fo_list.txt"
+DEFAULT_UNIVERSE = work_path("universe.txt")
+DEFAULT_HOLIDAYS = work_path("holidays.json")
+DEFAULT_FO_LIST = work_path("fo_list.txt")
 FO_MAX_AGE_DAYS = 7
 NOTE = "A scan is a list of charts that match a rule, not a list of stocks to buy."
 T2T = ("BE", "BZ")  # trade-to-trade series: delivery only, no intraday
 
-IST = datetime.timezone(datetime.timedelta(hours=5, minutes=30))
-IST_OFFSET = datetime.timedelta(hours=5, minutes=30)
-
 # NSE capital-market trading holidays 2026 (nseindia.com holiday-master, read 2026-10-23).
 # Weekend dates are harmless. 11-08 is Diwali Laxmi Pujan: a short Muhurat session at a time NSE announces.
-NSE_HOLIDAYS = {
-    "2026-01-15": "Municipal Corporation Election - Maharashtra",
-    "2026-01-26": "Republic Day",
-    "2026-02-15": "Mahashivratri",
-    "2026-03-03": "Holi",
-    "2026-03-21": "Id-Ul-Fitr (Ramadan Eid)",
-    "2026-03-26": "Shri Ram Navami",
-    "2026-03-31": "Shri Mahavir Jayanti",
-    "2026-04-03": "Good Friday",
-    "2026-04-14": "Dr. Baba Saheb Ambedkar Jayanti",
-    "2026-05-01": "Maharashtra Day",
-    "2026-05-28": "Bakri Id",
-    "2026-06-26": "Muharram",
-    "2026-08-15": "Independence Day",
-    "2026-09-14": "Ganesh Chaturthi",
-    "2026-10-02": "Mahatma Gandhi Jayanti",
-    "2026-10-20": "Dussehra",
+NSE_HOLIDAYS = dict(NSE_HOLIDAYS_2026, **{
     "2026-11-08": "Diwali Laxmi Pujan (Muhurat trading session only)",
-    "2026-11-10": "Diwali-Balipratipada",
-    "2026-11-24": "Prakash Gurpurb Sri Guru Nanak Dev",
-    "2026-12-25": "Christmas",
-}
+})
 CALENDAR_YEARS = {2026}  # 2027 is not published yet: the live API (cached in trader-in/holidays.json) covers it
 OPEN = datetime.time(9, 15)
 CLOSE = datetime.time(15, 30)   # the latest close: non-CAS stocks
-CAS_START = datetime.date(2026, 8, 3)  # NSE's closing auction session (15:15-15:35) for F&O stocks starts
-
 SETUPS = [
     ("breakout_20d", "20-day closing-high breakout"),
     ("bull_flag", "bull flag"),
@@ -212,35 +208,6 @@ def chart_path(k, rng, interval):
 
 # ---------------------------------------------------------------- ticks and bands
 
-def tick_size(price):
-    """NSE equity tick size by price (from Apr 15 2025; NSE reviews it monthly)."""
-    p = float(price)
-    if p < 250:
-        return 0.01
-    if p < 1000:
-        return 0.05
-    if p < 5000:
-        return 0.10
-    if p < 10000:
-        return 0.50
-    if p < 20000:
-        return 1.00
-    return 5.00
-
-
-def round_to_tick(price, mode="nearest"):
-    """Round to the NSE tick: mode 'down', 'up' or 'nearest'."""
-    t = tick_size(price)
-    n = float(price) / t
-    if mode == "down":
-        k = int(n + 1e-9) if n >= 0 else -int(-n + 1 - 1e-9)
-    elif mode == "up":
-        k = int(n - 1e-9) + (0 if abs(n - round(n)) < 1e-9 else 1)
-    else:
-        k = int(round(n))
-    return round(k * t, 2)
-
-
 def parse_band(text):
     """'20' -> 20.0, 'No Band' / '' -> None."""
     try:
@@ -249,33 +216,24 @@ def parse_band(text):
         return None
 
 
-def circuits(prev_close, band):
+def circuits(prev_close, band, *, day=None):
     """(upper, lower) circuit from the previous close and the band in %, rounded inside the band to the tick."""
     if prev_close is None or band is None:
         return None, None
-    up = round_to_tick(prev_close * (1 + band / 100.0), "down")
-    lo = round_to_tick(prev_close * (1 - band / 100.0), "up")
+    up = round_to_tick(prev_close * (1 + band / 100.0), "down", day=day)
+    lo = round_to_tick(prev_close * (1 - band / 100.0), "up", day=day)
     return up, lo
 
 
-def band_fields(price, prev_close, band):
+def band_fields(price, prev_close, band, *, day=None):
     """Watchlist fields for the price band. near_upper_circuit: price within 1 % of the upper circuit."""
-    up, lo = circuits(prev_close, band)
+    up, lo = circuits(prev_close, band, day=day)
     return {"band": band, "prev_close": None if prev_close is None else round(prev_close, 2),
             "upper_circuit": up, "lower_circuit": lo,
             "near_upper_circuit": bool(up is not None and price >= up * (1 - NEAR_UC))}
 
 
 # ---------------------------------------------------------------- time
-
-def to_ist(utc):
-    """Naive UTC -> naive IST (a fixed UTC+05:30)."""
-    return utc.replace(tzinfo=None) + IST_OFFSET
-
-
-def ist_to_utc(local):
-    return local.replace(tzinfo=None) - IST_OFFSET
-
 
 def ts_to_ist(ts):
     """Unix seconds -> naive India time. Never uses the machine's time zone."""
@@ -307,31 +265,6 @@ HOLIDAYS = dict(NSE_HOLIDAYS)
 HOLIDAY_YEARS = set(CALENDAR_YEARS)
 
 
-def parse_holidays(doc):
-    """NSE's holiday-master JSON ({"CM": [{"tradingDate": "26-Jan-2026", "description": ...}]}), or
-    {"holidays": {"2026-01-26": "Republic Day"}}, or a list of ISO dates -> {iso: name}."""
-    out = {}
-    if isinstance(doc, dict) and isinstance(doc.get("CM"), list):
-        for row in doc["CM"]:
-            try:
-                d = datetime.datetime.strptime(row.get("tradingDate", ""), "%d-%b-%Y").date()
-            except ValueError:
-                continue
-            out[d.isoformat()] = (row.get("description") or "NSE holiday").rstrip("*").strip()
-    elif isinstance(doc, dict) and isinstance(doc.get("holidays"), (dict, list)):
-        return parse_holidays(doc["holidays"])
-    elif isinstance(doc, dict):
-        for k, v in doc.items():
-            if re.match(r"^\d{4}-\d{2}-\d{2}$", str(k)):
-                out[k] = str(v or "NSE holiday")
-    elif isinstance(doc, list):
-        for x in doc:
-            d = x.get("date") if isinstance(x, dict) else x
-            if isinstance(d, str) and re.match(r"^\d{4}-\d{2}-\d{2}$", d):
-                out[d] = (x.get("name") or x.get("description") if isinstance(x, dict) else None) or "NSE holiday"
-    return out
-
-
 def use_holidays(extra):
     """Add holidays (from the cache or the live API) to the built-in list."""
     for d, name in extra.items():
@@ -340,47 +273,19 @@ def use_holidays(extra):
 
 
 def load_holiday_cache(path):
-    if not path or not os.path.exists(path):
-        return False
-    try:
-        with open(path, encoding="utf-8") as fh:
-            got = parse_holidays(json.load(fh))
-    except (ValueError, OSError):
-        return False
+    got = read_holidays(path)
     use_holidays(got)
     return bool(got)
 
 
 def trading_day(d):
-    """(is_trading_day, reason). Weekends and the NSE holiday list."""
-    if d.weekday() >= 5:
-        return False, "weekend"
-    name = HOLIDAYS.get(d.isoformat())
-    if name:
-        return False, "NSE holiday: " + name
-    return True, ""
+    return regular_trading_day(d, HOLIDAYS)
 
 
 def session(d):
     """(open_time, close_time) in India time, or None if closed all day. NSE has no early closes."""
     ok, _ = trading_day(d)
     return (OPEN, CLOSE) if ok else None
-
-
-def session_rules(cas, day):
-    """The day's rules for one stock. cas: True / False / None (unknown -> the stricter CAS rules).
-    Same function in every script of the pack. Zerodha square-off times: support.zerodha.com, read 2026-10-23."""
-    strict = cas is not False and day >= CAS_START
-    return {
-        "open": "09:15",
-        "close": "15:15" if strict else "15:30",        # end of continuous trading
-        "square_off": "15:12" if strict else "15:25",   # Zerodha MIS auto square-off
-        "flat_by_default": "15:00" if strict else "15:10",
-        "no_entries_after_default": "14:45",
-        "bars_5m": 72 if strict else 75,
-        "cas": cas, "label": "CAS stock (F&O): continuous trading ends 15:15, Zerodha squares off MIS at 15:12" if strict
-                 else "non-CAS stock: trades to 15:30, Zerodha squares off MIS at 15:25",
-    }
 
 
 def _hm(text):
@@ -749,49 +654,15 @@ def build_universe(equity_text, bands_text=None, index_text=None, include_t2t=Fa
     return [kept[k] for k in sorted(kept)], counts
 
 
-def parse_fo_list(text):
-    """NSE's fo_mktlots.csv (UNDERLYING, SYMBOL, lots...) or our fo_list.txt (one symbol a line) -> set of
-    stock symbols. Index rows (UNDERLYING starting NIFTY) and the repeated header row are skipped."""
-    text = text.lstrip("\ufeff")
-    first = text.split("\n", 1)[0]
-    out = set()
-    if "," in first and "UNDERLYING" in first.upper():
-        for r in csv.reader(io.StringIO(text)):
-            if len(r) < 2:
-                continue
-            und, sym = r[0].strip().upper(), r[1].strip().upper()
-            if not sym or sym == "SYMBOL" or und.startswith("NIFTY") or und == "UNDERLYING":
-                continue
-            out.add(sym)
-        return out
-    for ln in text.splitlines():
-        ln = ln.strip()
-        if ln and not ln.startswith("#"):
-            out.add(ln.split(",")[0].strip().upper())
-    return out
-
-
 def read_fo_cache(path):
-    """-> (set or None, fetched date or None)."""
-    if not path or not os.path.exists(path):
+    syms, date = read_fo_list(path)
+    if syms is None:
         return None, None
-    with open(path, encoding="utf-8", errors="replace") as fh:
-        text = fh.read()
-    m = re.match(r"#\s*fetched\s+(\d{4}-\d{2}-\d{2})", text)
-    when = datetime.date.fromisoformat(m.group(1)) if m else None
-    if when is None:
-        when = datetime.date.fromtimestamp(os.path.getmtime(path))
-    return parse_fo_list(text), when
+    return syms, datetime.date.fromisoformat(date) if date else datetime.date.fromtimestamp(os.path.getmtime(path))
 
 
 def write_fo_cache(path, symbols, today):
-    d = os.path.dirname(path)
-    if d:
-        os.makedirs(d, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as fh:
-        fh.write("# fetched %s (NSE fo_mktlots.csv: stocks with F&O = closing auction 15:15-15:35)\n" % today.isoformat())
-        for x in sorted(symbols):
-            fh.write(x + "\n")
+    write_fo_list(path, symbols, today, " (NSE fo_mktlots.csv)")
 
 
 def fetch_fo_list():
@@ -951,7 +822,8 @@ def scan_daily(data, symbols, now_utc, min_price, min_volume, min_turnover=0, me
                  "close_date": d_last.isoformat(), "rsi": round(nums["rsi"], 1),
                  "volume": int(vol) if vol is not None else None, "series": series,
                  "intraday": series not in T2T}
-            h.update(band_fields(closes[-1], closes[-2], band))  # did it close near the day's upper circuit?
+            h.update(band_fields(closes[-1], closes[-2], band, day=d_last))
+            h["close_rule_versions"] = rule_versions(d_last)
             h.update(rule_fields(_cas(meta, k), to_ist(now_utc).date()))
             hits.append(h)
     hits.sort(key=lambda h: (-(h["price"] * (h["volume"] or 0)), h["symbol"]))  # most rupees traded first
@@ -1149,7 +1021,7 @@ def scan_orb(stage1, symbols, day, cutoff, or_minutes, min_price=0.0, min_volume
             pc = prev_close(s_full, day)
             if pc is None and s_full is not s:
                 pc = prev_close(s, day)
-            rec.update(band_fields(h["price"], pc, band))
+            rec.update(band_fields(h["price"], pc, band, day=day))
             rec["series"] = series
             rec.update(rule_fields(_cas(meta, k), day))
             rec["source"] = "broker" if k in broker else "yahoo"
@@ -1353,12 +1225,14 @@ def load_meta(a, symbols=(), cfg=None, today=None):
     return meta, note
 
 
-def cas_note(counts):
+def cas_note(counts, day):
     n = counts.get("cas_unknown", 0)
     if not n:
         return ""
-    return ("CAS status unknown for %s stock%s (no F&O list: run scan.py universe, or pass --fo-list): "
-            "using the stricter CAS rules (close 15:15, square-off 15:12)." % (_count(n), "" if n == 1 else "s"))
+    rules = session_rules(None, day)
+    return ("CAS status unknown for %s stock%s (no F&O list: run scan.py universe, or pass --fo-list). "
+            "Continuous trading ends at %s, and MIS square-off is %s under the session rules for %s."
+            % (_count(n), "" if n == 1 else "s", rules["close"], rules["square_off"], day))
 
 
 def annotate_ltp(hits, path):
@@ -1473,8 +1347,7 @@ def cmd_universe(a):
         else:
             print("No sec_list.csv: price bands unknown.")
         if fo is not None:
-            print("Closing auction (CAS, F&O stocks, from fo_mktlots.csv): %s CAS stocks end continuous trading at "
-                  "15:15 (Zerodha MIS square-off 15:12); %s trade to 15:30 (square-off 15:25)."
+            print("Closing auction eligibility (from fo_mktlots.csv): %s CAS stocks, %s non-CAS stocks."
                   % (_count(ncas), _count(len(kept) - ncas)))
         else:
             print("No F&O list (fo_mktlots.csv): CAS status unknown, so the stricter CAS rules apply to every stock.")
@@ -1490,6 +1363,12 @@ def _dropped_line(counts):
 def cmd_daily(a):
     t0 = time.time()
     now = parse_now(a.now)
+    if getattr(a, "scheduled", False):
+        src_id = "offline_fixture" if a.offline else "yahoo_chart"
+        try:
+            check_source_permission(src_id, mode="scheduled", registry_path=getattr(a, "source_registry", None))
+        except SourcePermissionError as exc:
+            raise ScanError(str(exc)) from exc
     load_holiday_cache(a.holidays)
     offline_syms = None
     if a.offline:
@@ -1508,9 +1387,16 @@ def cmd_daily(a):
     nfailed = len(symbols) - counts["fetched"]
     annotate_ltp(hits, a.broker_ltp)
     as_of = ("%s close" % last_date.isoformat()) if last_date else None
-    doc = {"created_by": "india-scanner", "created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "mode": "daily",
+    retrieved = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    doc = {"created_by": "india-scanner", "created_at": retrieved, "mode": "daily",
+           "rule_versions": rule_versions(to_ist(now).date()),
            "as_of": as_of, "universe": len(symbols), "scanned": counts["scanned"], "failed": nfailed,
            "source": "yahoo", "currency": "INR",
+           "provenance": make_provenance(
+               source="yahoo", exchange="NSE", symbol="WATCHLIST", instrument_token="WATCHLIST",
+               exchange_timestamp=as_of or retrieved, retrieval_timestamp=retrieved,
+               timezone="Asia/Kolkata", interval="1d", adjustment_status="unadjusted",
+           ),
            "filters": {"min_price": a.min_price, "min_volume": a.min_volume, "min_turnover": a.min_turnover},
            "note": NOTE, "hits": hits}
     if a.offline:
@@ -1542,10 +1428,12 @@ def cmd_daily(a):
     if len(hits) > a.show:
         print("  ... and %d more in the watchlist (--show N for more)." % (len(hits) - a.show))
     print_ltp(hits)
-    if cas_note(counts):
-        print(cas_note(counts))
+    cas_message = cas_note(counts, to_ist(now).date())
+    if cas_message:
+        print(cas_message)
     if not a.no_write:
         print("Wrote %s (mode daily, %d hit%s)." % (a.out, len(hits), "" if len(hits) == 1 else "s"))
+    print("Rule versions: " + format_rule_versions(doc["rule_versions"]))
     print(NOTE + " Next: pick one chart, then /india-news SYMBOL.")
     return 0 if hits else 1
 
@@ -1562,6 +1450,12 @@ def _flags(h):
 def cmd_orb(a):
     t0 = time.time()
     now = parse_now(a.now)
+    if getattr(a, "scheduled", False):
+        src_id = "broker_mcp" if a.broker_bars else ("offline_fixture" if a.offline else "yahoo_chart")
+        try:
+            check_source_permission(src_id, mode="scheduled", registry_path=getattr(a, "source_registry", None))
+        except SourcePermissionError as exc:
+            raise ScanError(str(exc)) from exc
     at = parse_hhmm(a.at) if a.at else None
     cfg = read_config(a.config)
     until = parse_hhmm(a.until or cfg.get("no_entries_after") or "14:45", "--until")
@@ -1618,10 +1512,17 @@ def cmd_orb(a):
     failed.update(failed2)
     nfailed = len([k for k in symbols if k in failed or k not in data])
     as_of = "%s %s IST" % (day.isoformat(), cutoff.strftime("%H:%M"))
-    doc = {"created_by": "india-scanner", "created_at": now.strftime("%Y-%m-%dT%H:%M:%SZ"), "mode": "orb",
+    retrieved = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+    doc = {"created_by": "india-scanner", "created_at": retrieved, "mode": "orb",
+           "rule_versions": rule_versions(day),
            "as_of": as_of, "universe": len(symbols), "scanned": counts["scanned"], "failed": nfailed,
            "unconfirmed": counts["unconfirmed"], "source": "yahoo", "currency": "INR", "or_minutes": a.or_minutes,
            "interval": "%dm" % BAR_MIN,
+           "provenance": make_provenance(
+               source="broker" if broker else "yahoo", exchange="NSE", symbol="WATCHLIST", instrument_token="WATCHLIST",
+               exchange_timestamp=as_of, retrieval_timestamp=retrieved,
+               timezone="Asia/Kolkata", interval="%dm" % BAR_MIN, adjustment_status="unadjusted",
+           ),
            "filters": {"min_price": a.min_price, "min_volume": a.min_volume}, "note": NOTE, "hits": hits}
     if a.offline:
         doc["offline"] = os.path.basename(a.offline.rstrip("/"))
@@ -1656,10 +1557,12 @@ def cmd_orb(a):
     else:
         print("No chart closed above its opening-range high by %s." % clock_label(cutoff))
     print_ltp(hits)
-    if cas_note(counts):
-        print(cas_note(counts))
+    cas_message = cas_note(counts, day)
+    if cas_message:
+        print(cas_message)
     if not a.no_write:
         print("Wrote %s (mode orb, %d hit%s)." % (a.out, len(hits), "" if len(hits) == 1 else "s"))
+    print("Rule versions: " + format_rule_versions(doc["rule_versions"]))
     print(NOTE + " Next: pick one chart, then /india-news SYMBOL and /india-entry SYMBOL.")
     return 0 if hits else 1
 
@@ -1695,19 +1598,21 @@ def main(argv=None):
         p.add_argument("--cas", choices=["yes", "no"], help="treat every scanned stock as CAS / non-CAS")
         p.add_argument("--broker-ltp", metavar="FILE", help="a broker LTP/quote output, e.g. Kite's get_ltp, saved verbatim: "
                        "adds the live price to each hit")
-        p.add_argument("--config", default="trader-in/config.json")
+        p.add_argument("--config", default=work_path("config.json"))
         p.add_argument("--limit", type=int, help="scan only the first N symbols")
         p.add_argument("--min-price", type=float, default=min_price, help="rupees (%s)" % _n(min_price))
         p.add_argument("--min-volume", type=int, default=min_volume)
         p.add_argument("--offline", metavar="PATH", help="fixture folder or file instead of the network")
         p.add_argument("--now", help='pretend it is this time ("2026-10-19 10:15" IST, or ...Z)')
-        p.add_argument("--out", default="trader-in/watchlist.json")
+        p.add_argument("--out", default=work_path("watchlist.json"))
         p.add_argument("--holidays", default=DEFAULT_HOLIDAYS, help="NSE holiday cache (%s)" % DEFAULT_HOLIDAYS)
         p.add_argument("--no-write", action="store_true")
         p.add_argument("--pause", type=float, default=PAUSE, help="seconds between requests (%.1f)" % PAUSE)
         p.add_argument("--show", type=int, default=50, help="hits to print (all are written)")
         p.add_argument("--quiet", action="store_true")
         p.add_argument("--json", action="store_true")
+        p.add_argument("--scheduled", action="store_true", help="enforce data-source permission gate for scheduled runs")
+        p.add_argument("--source-registry", metavar="FILE", help="override data_sources.json permission registry")
 
     p = sub.add_parser("daily", help="pre-market setups from daily closes")
     common(p, 20.0, 0)
@@ -1737,4 +1642,10 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    # The output carries the rupee sign: a Windows console (cp1252) cannot print it, so write UTF-8.
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
     sys.exit(main())

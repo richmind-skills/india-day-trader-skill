@@ -157,13 +157,13 @@ through the conversation.
    waiting and how far, triggered at what time and price, or expired.
 3. To wait for it, Claude can run `entry.py watch SYMBOL --until 14:45` in
    the background, or `entry.py check SYMBOL --write` on a `/loop` every 5
-   minutes. `watch` wakes just after each bar closes, prints one line per
-   bar, and exits 0 on the trigger (it writes `trader-in/entry.json`) or 1
-   when the setup expires. Keep the computer awake while it watches: a
-   sleeping laptop pauses it, and it catches up, late, when it wakes.
-4. When it triggers, say the time and the price, and that nothing was placed.
-   If the trigger is more than a bar old, say that too: a late entry is a
-   different trade.
+   minutes. `watch` wakes just after each bar closes and prints one line per
+   bar. A current trigger exits 0; a late trigger exits 2 and writes
+   `late: true`; an expired watch, data failure, or other non-trigger exits
+   1. Keep the computer awake while it watches. If it catches an old trigger,
+   it reports `LATE, do not chase` with the original signal time.
+4. When it triggers, say the original signal time and price, and that nothing
+   was placed. A late trigger is not a current entry opportunity.
 5. Hand off to `/india-exit` to set the stop and the target BEFORE anything
    is bought.
 

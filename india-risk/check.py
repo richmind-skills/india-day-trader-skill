@@ -77,6 +77,35 @@ import os
 import re
 import sys
 
+# The shared package is a sibling of the skill folders.
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.realpath(__file__))))
+from india_core.market import (  # noqa: E402
+    CAS_START,
+    charges,
+    format_rule_versions,
+    ist_to_utc,
+    round_to_tick,
+    rule_versions,
+    session_rules,
+    tick_size,
+    to_ist,
+)
+from india_core.operations import evaluate_operational_state  # noqa: E402
+from india_core.paths import work_path  # noqa: E402
+from india_core.preflight import latest_preflight  # noqa: E402
+from india_core.risk_limits import check_portfolio_risk_caps, read_overrides, record_override  # noqa: E402
+from india_core.state import atomic_write_json, make_intent_id, order_fingerprint  # noqa: E402
+from india_core.trading_config import (  # noqa: E402
+    merge_live_limits,
+    paper_mode,
+    read_mode_file,
+    read_trading_config,
+    validate_artifact_mode,
+)
+from india_core.calendar import NSE_HOLIDAYS_2026, parse_holidays as load_holidays, trading_day as regular_trading_day
+from india_core.fo import cas_status, read_fo_list as load_fo_list
+from india_core.market import resolve_flat_by
+
 DEFAULTS = {
     "budget": None, "cash_buffer_pct": 10, "max_position_pct": 75, "max_order_inr": 40000,
     "min_order_inr": 100, "max_loss_per_trade_inr": 500, "max_daily_loss_inr": 1500, "max_trades_per_day": 3,
@@ -109,28 +138,10 @@ REF_WORDS = {"plan": "the plan's entry", "price": "the latest price", "limit": "
 
 # NSE capital-market trading holidays 2026 (NSE holiday-master, read 2026-10-23). Weekend dates are harmless.
 # 2027 is not published yet: cache the live list to trader-in/holidays.json (india-alerts does it).
-NSE_HOLIDAYS = {
-    "2026-01-15": "Municipal Corporation Election - Maharashtra",
-    "2026-01-26": "Republic Day",
-    "2026-02-15": "Mahashivratri",
-    "2026-03-03": "Holi",
+NSE_HOLIDAYS = dict(NSE_HOLIDAYS_2026, **{
     "2026-03-21": "Id-Ul-Fitr",
-    "2026-03-26": "Shri Ram Navami",
-    "2026-03-31": "Shri Mahavir Jayanti",
-    "2026-04-03": "Good Friday",
-    "2026-04-14": "Dr. Baba Saheb Ambedkar Jayanti",
-    "2026-05-01": "Maharashtra Day",
-    "2026-05-28": "Bakri Id",
-    "2026-06-26": "Muharram",
-    "2026-08-15": "Independence Day",
-    "2026-09-14": "Ganesh Chaturthi",
-    "2026-10-02": "Mahatma Gandhi Jayanti",
-    "2026-10-20": "Dussehra",
     "2026-11-08": "Diwali Laxmi Pujan (Muhurat trading: timing announced by NSE)",
-    "2026-11-10": "Diwali-Balipratipada",
-    "2026-11-24": "Prakash Gurpurb Sri Guru Nanak Dev",
-    "2026-12-25": "Christmas",
-}
+})
 CALENDAR_YEARS = (2026,)
 OPEN = datetime.time(9, 15)
 CLOSE = datetime.time(15, 30)
@@ -141,14 +152,6 @@ class RiskError(Exception):
 
 
 # ---------------------------------------------------------------- time (IST is UTC+05:30, no DST)
-
-def to_ist(utc):
-    return utc.replace(tzinfo=None) + datetime.timedelta(hours=5, minutes=30)
-
-
-def ist_to_utc(local):
-    return local.replace(tzinfo=None) - datetime.timedelta(hours=5, minutes=30)
-
 
 def parse_now(text):
     """ISO time -> naive UTC. A time without an offset is taken as IST."""
@@ -176,36 +179,8 @@ def parse_utc(text):
     return dt
 
 
-def load_holidays(doc):
-    """trader-in/holidays.json -> {YYYY-MM-DD: name}. Takes NSE's holiday-master JSON ({"CM": [{tradingDate:
-    "26-Jan-2026", description}]}), {"holidays": {...}} or a plain list of dates."""
-    out = {}
-    if isinstance(doc, dict) and isinstance(doc.get("holidays"), (dict, list)):
-        doc = doc["holidays"]
-    if isinstance(doc, dict) and isinstance(doc.get("CM"), list):
-        for r in doc["CM"]:
-            try:
-                d = datetime.datetime.strptime(str(r.get("tradingDate")), "%d-%b-%Y").date()
-            except ValueError:
-                continue
-            out[d.isoformat()] = r.get("description") or "NSE holiday"
-    elif isinstance(doc, dict):
-        out.update({str(k): str(v) for k, v in doc.items() if re.match(r"^\d{4}-\d{2}-\d{2}$", str(k))})
-    elif isinstance(doc, list):
-        for x in doc:
-            if re.match(r"^\d{4}-\d{2}-\d{2}$", str(x)):
-                out[str(x)] = "NSE holiday"
-    return out
-
-
 def trading_day(d, holidays=None):
-    """(is_trading_day, reason). Weekends and the NSE holiday list."""
-    if d.weekday() >= 5:
-        return False, "weekend"
-    name = (holidays or NSE_HOLIDAYS).get(d.isoformat())
-    if name:
-        return False, "NSE holiday: " + name
-    return True, ""
+    return regular_trading_day(d, holidays or NSE_HOLIDAYS)
 
 
 def hhmm(value, key):
@@ -255,88 +230,8 @@ def window_check(now_ist, c, holidays=None):
 # trading ends at 15:15 and Zerodha squares off MIS at 15:12 (non-CAS: 15:30 and 15:25; ₹50 + GST an order).
 # Unknown CAS status uses the stricter CAS rules. Same block in india-budget, india-risk and india-broker.
 
-CAS_START = datetime.date(2026, 8, 3)
 SOURCE_WORDS = {"broker": "broker, live", "broker-candles": "broker candles", "yahoo": "Yahoo, free, can lag",
                 "plan": "the plan", "manual": "typed in", "limit": "the limit price"}
-
-
-def session_rules(cas, day):
-    """Session times for one symbol on one day. cas: True / False / None (unknown -> strict)."""
-    if isinstance(day, str):
-        day = datetime.date.fromisoformat(day[:10])
-    strict = cas is not False and day >= CAS_START
-    return {
-        "open": "09:15",
-        "close": "15:15" if strict else "15:30",        # end of continuous trading
-        "square_off": "15:12" if strict else "15:25",   # Zerodha MIS auto square-off
-        "flat_by_default": "15:00" if strict else "15:10",
-        "no_entries_after_default": "14:45",
-        "bars_5m": 72 if strict else 75,
-        "cas": cas, "label": "CAS stock (F&O): continuous trading ends 15:15, Zerodha squares off MIS at 15:12"
-                             if strict else "non-CAS stock: trades to 15:30, Zerodha squares off MIS at 15:25",
-    }
-
-
-def load_fo_list(path):
-    """trader-in/fo_list.txt (one symbol a line, first line '# fetched YYYY-MM-DD') or NSE's fo_mktlots.csv
-    -> (set of CAS symbols, fetched date or None). Index rows (UNDERLYING starting with NIFTY) are skipped."""
-    if not path or not os.path.exists(path):
-        return None, None
-    syms, fetched = set(), None
-    with open(path, encoding="utf-8", errors="replace") as fh:
-        lines = fh.read().splitlines()
-    if path.lower().endswith(".csv") or (lines and "," in lines[0]):
-        for line in lines:
-            cells = [c.strip() for c in line.split(",")]
-            if len(cells) < 2 or not cells[1] or cells[1].upper() == "SYMBOL":
-                continue
-            if cells[0].upper().startswith("NIFTY") or cells[0].upper() == "UNDERLYING":
-                continue
-            syms.add(cells[1].upper())
-        m = re.search(r"(\d{4}-\d{2}-\d{2})", os.path.basename(path))
-        fetched = m.group(1) if m else None
-    else:
-        for line in lines:
-            line = line.strip()
-            if line.startswith("#"):
-                m = re.search(r"(\d{4}-\d{2}-\d{2})", line)
-                if m and not fetched:
-                    fetched = m.group(1)
-            elif line:
-                syms.add(line.upper())
-    return syms, fetched
-
-
-def cas_status(sym, plan=None, cfg=None, fo=None, flag=None):
-    """(True / False / None, where it came from) for a symbol. Order: --cas, the plan, the config lists,
-    the F&O list; else None (unknown -> the strict rules)."""
-    sym = str(sym or "").upper()
-    if flag in ("yes", "no"):
-        return flag == "yes", "--cas %s" % flag
-    if isinstance(plan, dict) and isinstance(plan.get("cas"), bool):
-        return plan["cas"], "the plan"
-    cfg = cfg or {}
-    if sym in {str(s).upper() for s in cfg.get("non_cas_symbols") or []}:
-        return False, "non_cas_symbols in the config"
-    if sym in {str(s).upper() for s in cfg.get("cas_symbols_extra") or []}:
-        return True, "cas_symbols_extra in the config"
-    if fo is not None:
-        return sym in fo, "the NSE F&O list"
-    return None, "unknown (no F&O list): the stricter CAS rules apply"
-
-
-def resolve_flat_by(value, rules):
-    """(HH:MM, warning or None). "auto" or empty -> the symbol's flat_by_default; a time at or after the
-    square-off is clamped to the default."""
-    v = str(value or "auto").strip()
-    if v.lower() == "auto":
-        return rules["flat_by_default"], None
-    if not re.match(r"^([01]\d|2[0-3]):[0-5]\d$", v):
-        return rules["flat_by_default"], "flat_by %r is not HH:MM: using %s" % (value, rules["flat_by_default"])
-    if v >= rules["square_off"]:
-        return rules["flat_by_default"], ("flat_by %s is at or after Zerodha's %s MIS square-off for this stock: "
-                                          "using %s" % (v, rules["square_off"], rules["flat_by_default"]))
-    return v, None
 
 
 def _broker_key(key):
@@ -416,53 +311,8 @@ def load_broker_instrument(path):
 
 # ---------------------------------------------------------------- ticks, charges, money (shared table)
 
-def tick_size(price):
-    """NSE tick size by price band (from Apr 15 2025; NSE reviews it monthly)."""
-    if price < 250:
-        return 0.01
-    if price < 1000:
-        return 0.05
-    if price < 5000:
-        return 0.10
-    if price < 10000:
-        return 0.50
-    if price < 20000:
-        return 1.00
-    return 5.00
-
-
-def round_to_tick(price, mode="nearest", tick=None):
-    """Round to the stock's tick: 'down', 'up' or 'nearest'. Works in paise so 1215.35 stays exact.
-    tick: the broker's tick_size for the stock (an instrument lookup, e.g. Kite's search_instruments) wins over the table."""
-    t = int(round((tick or tick_size(price)) * 100))
-    p = round(price * 100, 4)
-    n = p / t
-    k = math.floor(n + 1e-9) if mode == "down" else math.ceil(n - 1e-9) if mode == "up" else math.floor(n + 0.5)
-    return round(k * t / 100.0, 2)
-
-
-def on_tick(price, tick=None):
-    return abs(round_to_tick(price, "nearest", tick) - float(price)) < 0.001
-
-
-def charges(buy_value, sell_value, product="MIS", exchange="NSE"):
-    """Indian equity round-trip charges in rupees, Zerodha's list as of 2026-10: check your broker's
-    charge list. Brokerage: intraday min(20, 0.03 %) per executed order, delivery 0. STT: intraday
-    0.025 % on the sell, delivery 0.1 % on both. Exchange: NSE 0.00297 %, BSE 0.00375 % of turnover.
-    SEBI: Rs 10 a crore. Stamp duty on the buy: intraday 0.003 %, delivery 0.015 %. GST 18 % on
-    brokerage + exchange + SEBI."""
-    intraday = str(product).upper() != "CNC"
-    turnover = buy_value + sell_value
-    brokerage = sum(min(20.0, 0.0003 * v) for v in (buy_value, sell_value) if v > 0) if intraday else 0.0
-    stt = 0.00025 * sell_value if intraday else 0.001 * turnover
-    exch = (0.0000375 if str(exchange).upper() == "BSE" else 0.0000297) * turnover
-    sebi = 0.000001 * turnover
-    stamp = (0.00003 if intraday else 0.00015) * buy_value
-    gst = 0.18 * (brokerage + exch + sebi)
-    parts = {"brokerage": brokerage, "stt": stt, "exchange": exch, "sebi": sebi, "stamp": stamp, "gst": gst}
-    out = {k: round(v, 2) for k, v in parts.items()}
-    out["total"] = round(sum(parts.values()), 2)
-    return out
+def on_tick(price, tick=None, *, day=None):
+    return abs(round_to_tick(price, "nearest", tick, day=day) - float(price)) < 0.001
 
 
 def inr(x):
@@ -558,12 +408,7 @@ def exit_core(order):
 
 def fingerprint(order):
     """Same function in india-broker/ticket.py: the exact order (entry + exit legs) that was checked."""
-    core = {k: order[k] for k in KITE_FIELDS if k in order and order[k] is not None}
-    ex = exit_core(order)
-    if ex:
-        core["exit_plan"] = ex
-    blob = json.dumps(core, sort_keys=True, separators=(",", ":"))
-    return hashlib.sha256(blob.encode("utf-8")).hexdigest()[:16]
+    return order_fingerprint(order)
 
 
 def account(cfg, portfolio, prices):
@@ -609,8 +454,78 @@ def rec_is_entry(rec):
     return str(rec.get("side", "")).lower() == "buy"
 
 
+ACTIVE_STATUSES = {"approved", "placed", "filled"}
+INACTIVE_STATUSES = {"denied", "failed", "declined"}
+KNOWN_STATUSES = ACTIVE_STATUSES | INACTIVE_STATUSES
+
+
 def placed_today(state, today):
     return [r for r in (state or {}).get("orders", []) if r.get("status") == "placed" and rec_day(r) == today]
+
+
+def analyze_state_today(state, today, per_trade_max=None, state_error=None):
+    """Fail-closed daily risk counter across approved, placed, and filled states (REQ-BRD-01)."""
+    if state_error:
+        return [], [], 0.0, state_error
+    if state is None:
+        return [], [], 0.0, None
+    if not isinstance(state, dict) or not isinstance(state.get("orders", []), list):
+        return [], [], 0.0, "broker state is malformed or missing an orders list"
+    today_rows = [r for r in state.get("orders", []) if isinstance(r, dict) and rec_day(r) == today]
+    for r in today_rows:
+        st = r.get("status")
+        if st not in KNOWN_STATUSES:
+            return [], [], 0.0, "unknown order state %r for %s" % (st, r.get("symbol") or "?")
+
+    # Group by intent_id (or fingerprint, else row position) so approved->placed->filled counts once,
+    # while unresolved approved or filled orders still consume limits and denied/failed cancel approval.
+    by_key = {}
+    order_keys = []
+    placed_unlinked_entries = set()
+    for idx, r in enumerate(today_rows):
+        st = r.get("status")
+        iid = r.get("intent_id")
+        fp = r.get("fingerprint")
+        if iid:
+            key = ("intent", iid)
+        elif fp:
+            key = ("fp", fp)
+        elif st == "filled" and not iid and not fp:
+            sym = str(r.get("symbol", "")).upper()
+            side = str(r.get("side", "")).lower()
+            if (sym, side) in placed_unlinked_entries:
+                continue
+            key = ("row", idx)
+        else:
+            key = ("row", idx)
+            if st == "placed":
+                placed_unlinked_entries.add((str(r.get("symbol", "")).upper(), str(r.get("side", "")).lower()))
+        if key not in by_key:
+            order_keys.append(key)
+        prev_r = by_key.get(key)
+        # Keep the richest active record, or mark inactive if terminal denied/failed/declined follows approval
+        if prev_r is None:
+            by_key[key] = dict(r)
+        else:
+            merged = dict(prev_r)
+            merged.update({k: v for k, v in r.items() if v is not None})
+            if st in INACTIVE_STATUSES and prev_r.get("status") == "approved":
+                merged["status"] = st
+            elif prev_r.get("status") in ACTIVE_STATUSES and st in ACTIVE_STATUSES:
+                merged["status"] = st
+            by_key[key] = merged
+
+    active = [by_key[k] for k in order_keys if by_key[k].get("status") in ACTIVE_STATUSES]
+    entries = [r for r in active if rec_is_entry(r)]
+    loss_today = 0.0
+    for r in entries:
+        ml = _f(r.get("max_loss"))
+        if ml is None:
+            if per_trade_max is not None:
+                loss_today += float(per_trade_max)
+        else:
+            loss_today += ml
+    return active, entries, loss_today, None
 
 
 # ---------------------------------------------------------------- the check
@@ -624,9 +539,37 @@ def kind_guess(order, acct, sym, q):
     return "entry"
 
 
+def timemachine_failures(doc, min_firings):
+    """Read current Time Machine reports and older saved gate summaries."""
+    if not isinstance(doc, dict):
+        return ["missing Time Machine run (requires >= %d firings and net R >= 0)" % min_firings]
+    hist = doc.get("history") if isinstance(doc.get("history"), dict) else {}
+    sim = doc.get("mc") if isinstance(doc.get("mc"), dict) else doc.get("simulation")
+    sim = sim if isinstance(sim, dict) else {}
+    firings = hist.get("triggered", doc.get("history_firings", hist.get("firings", doc.get("firings"))))
+    net = _f(sim.get("avg_R_net", doc.get("net_avg_r", sim.get("net_avg_r", doc.get("avg_r_net")))))
+    observed = _f(hist.get("avg_R_net"))
+    count = _f(firings)
+    reasons = []
+    if count is None or not count.is_integer():
+        reasons.append("missing or invalid past firing count")
+    elif count < min_firings:
+        reasons.append("only %d past firings (min %d)" % (count, min_firings))
+    if net is None or not math.isfinite(net):
+        reasons.append("missing or invalid net average R")
+    elif net < 0:
+        reasons.append("net average R %.3f < 0" % net)
+    if "avg_R_net" in hist and (observed is None or not math.isfinite(observed) or observed < 0):
+        reasons.append("historical net average R is negative or invalid")
+    return reasons
+
+
 def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=None, price_times=None,
           sec_list=None, prev_close=None, holidays=None, broker_ltp=None, broker_inst=None, broker_day=None,
-          fo=None, cas_flag=None, price_sources=None):
+          fo=None, cas_flag=None, price_sources=None, preflight=None, require_preflight=False,
+          kill_switch=False, state_error=None, lane=None, mode_doc=None, working_dir=None,
+          open_positions=None, lane_trades=None, sector_map=None, timemachine=None,
+          overrides=None, operational_state=None, reconciliation=None, timemachine_by_order=None):
     """Pure function. Returns {"results": [...], "pass": n, "block": n, "warnings": [...]}.
 
     now          naive UTC (default: the real clock); its IST date is "today"
@@ -639,26 +582,36 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                  broker_day is today: the circuit limits are for one day)
     fo, cas_flag the NSE F&O list (set) and --cas yes|no: closing-auction (CAS) session rules per symbol
     price_sources {SYM: "broker" | "yahoo"} for the prices in prices.json (default yahoo)"""
+    try:
+        paper_mode(cfg if cfg is not None else {})
+    except ValueError as exc:
+        raise RiskError(str(exc)) from exc
     c = dict(DEFAULTS)
     c.update(cfg or {})
+    eff_lane = lane or ("paper" if paper_mode(c) else "live")
+    if eff_lane == "live" and isinstance(mode_doc, dict):
+        c = merge_live_limits(c, mode_doc)
     prices = {str(k).upper(): float(v) for k, v in (prices or {}).items() if _f(v)}
     prev_close = {str(k).upper(): float(v) for k, v in (prev_close or {}).items() if _f(v)}
     now_utc = now or parse_now(None)
     now_ist = to_ist(now_utc)
     today = today or now_ist.date().isoformat()
+    versions = rule_versions(today)
     acct, top_warn = account(c, portfolio, prices)
     blocked = {str(b).upper() for b in c.get("blocked") or []}
-    done_today = placed_today(state, today)
+    done_today, entries_today, loss_today, state_unsafe = analyze_state_today(
+        state, today, per_trade_max=_f(c.get("max_loss_per_trade_inr")), state_error=state_error
+    )
+    if state_unsafe:
+        top_warn.append("risk state unsafe (%s): new entries blocked until reconciled; exits remain available"
+                        % state_unsafe)
+    if kill_switch:
+        top_warn.append("kill switch active (STOP file present): all new entries blocked; exits remain available")
     count_today = len(done_today)
-    entries_today = [r for r in done_today if rec_is_entry(r)]
-    loss_today = 0.0
     for r in entries_today:
-        ml = _f(r.get("max_loss"))
-        if ml is None:
-            top_warn.append("an entry placed today (%s %s) has no max loss in the log; not counted in "
-                            "the daily loss" % (r.get("side"), r.get("symbol")))
-        else:
-            loss_today += ml
+        if _f(r.get("max_loss")) is None:
+            top_warn.append("an entry recorded today (%s %s) has no max loss; counted at per-trade limit %s"
+                            % (r.get("side"), r.get("symbol"), money(_f(c.get("max_loss_per_trade_inr")) or 0)))
     placed_keys = {(str(r.get("symbol", "")).upper(), str(r.get("side", "")).lower()) for r in done_today}
     win_reasons, win_warns = window_check(now_ist, c, holidays)
     open_day = trading_day(now_ist.date(), dict(NSE_HOLIDAYS, **(holidays or {})))[0]
@@ -747,9 +700,10 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                 v = _f(o.get(k))
                 if v is None or v <= 0:
                     reasons.append("format: %s must be a positive number, got %r" % (k, o.get(k)))
-                elif not on_tick(v, otick):
+                elif not on_tick(v, otick, day=today):
                     reasons.append("format: %s %s is not on the tick (%s); Kite rejects it, use %s"
-                                   % (k, o.get(k), _num(otick or tick_size(v)), _p(round_to_tick(v, "nearest", otick))))
+                                   % (k, o.get(k), _num(otick or tick_size(v, day=today)),
+                                      _p(round_to_tick(v, "nearest", otick, day=today))))
         if typ in ("LIMIT", "SL") and _f(o.get("price")) is None:
             reasons.append("format: a %s order needs a price" % typ)
         if typ in ("SL", "SL-M") and _f(o.get("trigger_price")) is None:
@@ -785,7 +739,7 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
             cands = [(p, w) for p, w in ((plan_entry, "plan"), (live, "price")) if p]
             if cands:
                 ref, ref_from = max(cands, key=lambda x: x[0])
-                ref = round_to_tick(ref, "nearest", ktick)
+                ref = round_to_tick(ref, "nearest", ktick, day=today)
                 if live and ref_from == "price" and plan_entry and live > plan_entry + PAISA:
                     info.append("%s last %s (%s) is above the plan's entry %s: the risk is measured from %s"
                                 % (sym, _p(live), SOURCE_WORDS.get(live_src, live_src), _p(plan_entry), _p(ref)))
@@ -855,8 +809,8 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                                     circuit_src, _p(lower or 0), _p(upper)))
         elif band and pc:
             circuit_src = "NSE sec_list %s%% band on the %s previous close" % (_num(band), _p(pc))
-            upper = round_to_tick(pc * (1 + band / 100.0), "down")
-            lower = round_to_tick(pc * (1 - band / 100.0), "up")
+            upper = round_to_tick(pc * (1 + band / 100.0), "down", day=today)
+            lower = round_to_tick(pc * (1 - band / 100.0), "up", day=today)
             if side == "buy" and kind == "entry" and ref:
                 near = upper * (1 - NEAR_CIRCUIT_PCT / 100.0)
                 if ref >= near - PAISA:
@@ -916,7 +870,7 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                     v = _f(g.get(k))
                     if v is None or v <= 0:
                         reasons.append("format: the GTT needs a positive %s" % k)
-                    elif not on_tick(v):
+                    elif not on_tick(v, day=today):
                         reasons.append("format: the GTT %s %s is not on the tick" % (k, _p(v)))
                 legs.append(g)
             else:
@@ -942,9 +896,9 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                                        % (lg.get("product"), product))
                     for k in ("price", "trigger_price"):
                         v = _f(lg.get(k))
-                        if v is not None and not on_tick(v):
+                        if v is not None and not on_tick(v, day=today):
                             reasons.append("format: an exit leg's %s %s is not on the tick (%s)"
-                                           % (k, _p(v), _num(tick_size(v))))
+                                           % (k, _p(v), _num(tick_size(v, day=today))))
             for lg in legs:
                 if str(lg.get("tradingsymbol", "")).upper() != sym or str(lg.get("exchange", "")).upper() != exch:
                     reasons.append("format: an exit leg is for %s:%s, the entry is %s:%s"
@@ -981,7 +935,7 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                     risk_ps = risk_c / 100.0
                     shares = q or 0
                     buy_v, sell_v = (shares * ref, shares * stop) if long else (shares * stop, shares * ref)
-                    ch = charges(buy_v, sell_v, product or "MIS", exch or "NSE")
+                    ch = charges(buy_v, sell_v, product or "MIS", exch or "NSE", day=today)
                     max_loss = round(shares * risk_c / 100.0 + ch["total"], 2)
                     cap = _f(c.get("max_loss_per_trade_inr"))
                     if cap and max_loss > cap + PAISA:
@@ -989,6 +943,14 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                                      "your %s max loss per trade"
                                      % (_num(shares), _p(risk_ps), money(shares * risk_c / 100.0),
                                         money(ch["total"]), money(max_loss), money(cap)))
+                    max_cost_pct = _f(c.get("max_cost_share_pct"))
+                    planned_risk = shares * risk_c / 100.0
+                    if max_cost_pct is not None and planned_risk > 0:
+                        slip_est = float(c.get("expected_slippage_inr") or 0.0)
+                        cost_share = 100.0 * (ch["total"] + slip_est) / planned_risk
+                        if cost_share > max_cost_pct + 1e-9:
+                            later.append("cost share: %.2f%% of planned risk exceeds %s%% max_cost_share_pct"
+                                         % (cost_share, _num(max_cost_pct)))
                     min_rr = _f(c.get("min_reward_risk"))
                     if target:
                         if (long and target <= ref + PAISA) or (not long and target >= ref - PAISA):
@@ -1045,6 +1007,73 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                          "your limit is %d a day" % (count_today, passed_so_far, cap_n))
         seen.add(key)
 
+        if kill_switch:
+            later.append("kill switch: STOP file present; all new entries blocked")
+        if state_unsafe:
+            later.append("risk state unsafe: %s" % state_unsafe)
+
+        # live_limits allowlists (REQ-TOG-04)
+        if eff_lane == "live":
+            allowed_syms = [str(x).upper() for x in (c.get("allowed_symbols") or [])]
+            if allowed_syms and sym and sym not in allowed_syms:
+                later.append("live limits: %s is not in allowed_symbols (%s)" % (sym, ", ".join(allowed_syms)))
+            allowed_stps = [str(x).lower() for x in (c.get("allowed_setups") or [])]
+            ord_setup = str(plan.get("setup") or o.get("setup") or "").lower()
+            if allowed_stps and ord_setup and ord_setup not in allowed_stps:
+                later.append("live limits: setup %s is not in allowed_setups (%s)" % (ord_setup, ", ".join(allowed_stps)))
+
+        # weekly/monthly loss, consecutive-loss cooldown, open risk, and sector caps (REQ-RISK-01..03)
+        if kind == "entry" and any(c.get(k) is not None for k in (
+            "max_weekly_loss_inr", "max_monthly_loss_inr", "cooldown_after_losses",
+            "max_open_risk_inr", "max_positions_per_sector",
+        )):
+            eff_open_pos = open_positions
+            if eff_open_pos is None and isinstance(portfolio, dict):
+                eff_open_pos = portfolio.get("positions")
+            port_cap = check_portfolio_risk_caps(
+                symbol=sym,
+                order_risk_inr=(max_loss or 0.0) + batch_loss,
+                cfg=c,
+                today=datetime.date.fromisoformat(today),
+                working_dir=working_dir,
+                lane=eff_lane,
+                open_positions=eff_open_pos,
+                lane_trades=lane_trades,
+                sector_map=sector_map,
+            )
+            later.extend(port_cap["reasons"])
+
+        # Time Machine gate (REQ-EDGE-01)
+        tm_doc = timemachine_by_order.get(fingerprint(o)) if timemachine_by_order is not None else timemachine
+        if isinstance(tm_doc, dict) or c.get("require_timemachine_gate") or timemachine_by_order is not None:
+            min_f = int(c.get("min_tm_firings") or 20)
+            ov_list = list(overrides or [])
+            has_tm_override = any(str(ov.get("rule") or "") == "timemachine" and str(ov.get("reason") or "").strip() for ov in ov_list)
+            tm_fail = timemachine_failures(tm_doc, min_f)
+            if tm_fail and not has_tm_override:
+                later.append("timemachine: %s" % "; ".join(tm_fail))
+
+        # Operational state & restart broker reconciliation (REQ-REC-01, REQ-REC-02)
+        if isinstance(operational_state, dict) and not operational_state.get("entries_allowed", True):
+            later.append("operational state (%s): %s" % (
+                operational_state.get("state"), "; ".join(operational_state.get("reasons") or ["entries blocked"])))
+        if isinstance(reconciliation, dict) and not reconciliation.get("match", True):
+            later.append("reconciliation mismatch: " + "; ".join(reconciliation.get("mismatches") or ["broker disagrees"]))
+
+        # preflight gate (REQ-DATA-02): entries require PASS when preflight is active; exits never blocked
+        if preflight is not None or require_preflight:
+            if isinstance(preflight, dict) and "verdict" in preflight:
+                pf_res = preflight
+            elif isinstance(preflight, dict):
+                pf_res = preflight.get(sym)
+            else:
+                pf_res = None
+            if pf_res is None:
+                if require_preflight:
+                    later.append("preflight: no PASS for %s today" % sym)
+            elif pf_res.get("verdict") != "PASS":
+                later.append("preflight: " + "; ".join(pf_res.get("reasons") or ["BLOCK"]))
+
         if kind == "entry":
             reasons.extend(later)
         else:
@@ -1068,8 +1097,10 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
                     acct["shares"][sym] = held - q
             elif q is not None and side == "sell":
                 acct["shares"][sym] = held - q
+        fp = fingerprint(o)
         results.append({
-            "index": i, "symbol": sym, "exchange": exch, "side": side, "product": product, "kind": kind,
+            "index": i, "intent_id": o.get("intent_id") or make_intent_id(today, i, fp),
+            "symbol": sym, "exchange": exch, "side": side, "product": product, "kind": kind,
             "amount": "%s shares" % (_num(q) if q is not None else qty_raw),
             "value_inr": round(value, 2) if value is not None else None,
             "entry_ref": round(ref, 2) if ref else None, "entry_ref_from": ref_from,
@@ -1079,14 +1110,16 @@ def check(orders, cfg, portfolio=None, prices=None, state=None, today=None, now=
             "cas": cas, "square_off": rules["square_off"], "session_close": rules["close"],
             "price_source": (live_src if ref_from == "price" else ref_from),
             "circuit_source": circuit_src,
-            "fingerprint": fingerprint(o), "verdict": verdict,
+            "fingerprint": fp, "verdict": verdict,
+            "rule_versions": versions,
             "reasons": reasons, "warnings": warns, "info": info,
         })
 
     return {
         "date": today,
+        "rule_versions": versions,
         "now_ist": now_ist.strftime("%Y-%m-%d %H:%M"),
-        "paper": bool(c.get("paper", True)),
+        "paper": paper_mode(c),
         "currency": "INR",
         "results": results,
         "pass": sum(1 for r in results if r["verdict"] == "PASS"),
@@ -1117,6 +1150,8 @@ def report(res):
     lines.append("%d passed, %d blocked at %s IST. Cash after the passed orders: %s (%s account)."
                  % (res["pass"], res["block"], res["now_ist"], money(res["cash_after"]),
                     "paper" if res["paper"] else "LIVE"))
+    if res.get("rule_versions"):
+        lines.append("Rule versions: " + format_rule_versions(res["rule_versions"]))
     if res["block"]:
         lines.append("Blocked orders do not go to the broker. Fix the order or your rules, then check again.")
     else:
@@ -1155,25 +1190,34 @@ def load_prices(pdoc):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description="Check proposed orders against your limits (india-risk).")
-    ap.add_argument("--orders", default="trader-in/orders.json")
-    ap.add_argument("--config", default="trader-in/config.json")
-    ap.add_argument("--portfolio", default="trader-in/portfolio.json",
+    ap.add_argument("--orders", default=work_path("orders.json"))
+    ap.add_argument("--config", default=work_path("config.json"))
+    ap.add_argument("--lane", choices=["paper", "live"], help="select config.paper.json or config.live.json")
+    ap.add_argument("--portfolio", default=work_path("portfolio.json"),
                     help="your account; if missing, a fresh account funded with the budget")
-    ap.add_argument("--prices", default="trader-in/prices.json")
-    ap.add_argument("--sec-list", default="trader-in/sec_list.csv",
+    ap.add_argument("--prices", default=work_path("prices.json"))
+    ap.add_argument("--sec-list", default=work_path("sec_list.csv"),
                     help="NSE sec_list.csv (series and price band), from nsearchives.nseindia.com")
-    ap.add_argument("--holidays", default="trader-in/holidays.json", help="cached NSE holiday list")
-    ap.add_argument("--state", default="trader-in/state/broker.json", help="what india-broker placed today")
+    ap.add_argument("--holidays", default=work_path("holidays.json"), help="cached NSE holiday list")
+    ap.add_argument("--state", default=work_path("state/broker.json"), help="what india-broker placed today")
     ap.add_argument("--broker-ltp", metavar="FILE", help="a saved broker LTP/quote answer, e.g. Kite's get_ltp: the fresh price")
     ap.add_argument("--price", action="append", metavar="SYM=PRICE", help="a price Claude just got from the broker's get_ltp")
     ap.add_argument("--broker-instrument", metavar="FILE",
                     help="a saved broker instrument-lookup answer, e.g. Kite's search_instruments: today's circuit limits and tick")
-    ap.add_argument("--fo-list", default="trader-in/fo_list.txt",
+    ap.add_argument("--fo-list", default=work_path("fo_list.txt"),
                     help="NSE F&O symbols (CAS stocks): trader-in/fo_list.txt or fo_mktlots.csv")
     ap.add_argument("--cas", choices=["yes", "no"], help="override: is this a closing-auction (F&O) stock?")
     ap.add_argument("--now", help="pretend it is this IST time, e.g. \"2026-10-19 09:50\"")
     ap.add_argument("--today", help="YYYY-MM-DD (default: today in IST)")
-    ap.add_argument("--out", default="trader-in/state/risk.json", help="where the verdicts are recorded")
+    ap.add_argument("--out", default=work_path("state/risk.json"), help="where the verdicts are recorded")
+    ap.add_argument("--preflight", metavar="FILE", help="preflight JSON result file")
+    ap.add_argument("--preflight-log", default=work_path("state/preflight.jsonl"),
+                    help="preflight JSONL log (default trader-in/state/preflight.jsonl)")
+    ap.add_argument("--require-preflight", action="store_true",
+                    help="block new entries unless a preflight PASS exists for today")
+    ap.add_argument("--timemachine", metavar="FILE", help="timemachine.json for REQ-EDGE-01 gate check")
+    ap.add_argument("--override-rule", help="rule being overridden (requires --override-reason)")
+    ap.add_argument("--override-reason", help="explicit user reason appended to state/overrides.jsonl")
     ap.add_argument("--no-write", action="store_true", help="do not record the verdicts")
     ap.add_argument("--json", action="store_true")
     a = ap.parse_args(argv)
@@ -1185,7 +1229,8 @@ def main(argv=None):
         orders = doc.get("orders", doc) if isinstance(doc, dict) else doc
         if not isinstance(orders, list) or not orders:
             raise RiskError("no orders in %s" % a.orders)
-        cfg = read_json(a.config, "config", required=False) or {}
+        cfg = read_trading_config(a.config, lane=a.lane)
+        validate_artifact_mode(doc, cfg, "Order file")
         portfolio = read_json(a.portfolio, "portfolio", required=False)
         pdoc = read_json(a.prices, "prices", required=False) or {}
         prices, times, prev, srcs = load_prices(pdoc)
@@ -1206,27 +1251,53 @@ def main(argv=None):
             except (OSError, ValueError) as e:
                 raise RiskError("cannot read the broker instrument file %s: %s" % (a.broker_instrument, e))
         fo = load_fo_list(a.fo_list)[0]
-        state = read_json(a.state, "broker state", required=False)
+        state = None
+        state_error = None
+        if a.state and os.path.exists(a.state):
+            try:
+                state = read_json(a.state, "broker state", required=False)
+            except RiskError as e:
+                state_error = str(e)
+        wdir = os.path.dirname(os.path.abspath(a.config))
+        stop_file = os.path.join(wdir, "STOP")
+        kill_switch = os.path.exists(stop_file)
+        mode_doc = read_mode_file(wdir, now_utc=now)
+        tm_doc = read_json(a.timemachine, "timemachine", required=False) if a.timemachine else None
+        ov_path = os.path.join(wdir, "state", "overrides.jsonl")
+        if a.override_rule is not None or a.override_reason is not None:
+            record_override(overrides_path=ov_path, who="user", rule=a.override_rule or "risk",
+                            reason=a.override_reason, order=orders[0].get("tradingsymbol"))
+        ov_list = read_overrides(ov_path)
         sec = load_sec_list(a.sec_list) if a.sec_list and os.path.exists(a.sec_list) else None
         hol = load_holidays(read_json(a.holidays, "holidays", required=False))
+        pf_arg = None
+        if a.preflight:
+            pf_arg = read_json(a.preflight, "preflight result")
+        elif a.preflight_log and os.path.exists(a.preflight_log):
+            eff_today = a.today or to_ist(now).date().isoformat()
+            pf_arg = {}
+            for o in orders:
+                osym = str(o.get("tradingsymbol", "")).strip().upper()
+                if osym and osym not in pf_arg:
+                    rec = latest_preflight(a.preflight_log, osym, eff_today)
+                    if rec is not None:
+                        pf_arg[osym] = rec
+            if not pf_arg and not a.require_preflight:
+                pf_arg = None
         res = check(orders, cfg, portfolio, prices, state, a.today, now, times, sec, prev, hol,
-                    broker_ltp=broker, broker_inst=binst, broker_day=bday, fo=fo, cas_flag=a.cas, price_sources=srcs)
+                    broker_ltp=broker, broker_inst=binst, broker_day=bday, fo=fo, cas_flag=a.cas,
+                    price_sources=srcs, preflight=pf_arg, require_preflight=a.require_preflight,
+                    kill_switch=kill_switch, state_error=state_error, lane=a.lane, mode_doc=mode_doc,
+                    working_dir=wdir, timemachine=tm_doc, overrides=ov_list)
         if pdoc.get("as_of"):
             res["prices_as_of"] = pdoc["as_of"]
         if not a.no_write:
-            d = os.path.dirname(a.out)
-            if d:
-                os.makedirs(d, exist_ok=True)
             rec = dict(res)
             rec["checked_at"] = datetime.datetime.now(datetime.timezone.utc).replace(
                 microsecond=0, tzinfo=None).strftime("%Y-%m-%dT%H:%M:%SZ")
             rec["orders_file"] = a.orders
-            tmp = a.out + ".tmp"
-            with open(tmp, "w", encoding="utf-8") as fh:
-                json.dump(rec, fh, indent=2, ensure_ascii=False)
-                fh.write("\n")
-            os.replace(tmp, a.out)
-    except RiskError as e:
+            atomic_write_json(a.out, rec)
+    except (RiskError, ValueError) as e:
         print("check.py: %s" % e, file=sys.stderr)
         return 1
     print(json.dumps(res, indent=2, ensure_ascii=False) if a.json else report(res))
@@ -1234,4 +1305,10 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    # The output carries the rupee sign: a Windows console (cp1252) cannot print it, so write UTF-8.
+    for _stream in (sys.stdout, sys.stderr):
+        try:
+            _stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError):
+            pass
     sys.exit(main())
